@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/xentinel-protocol",
+    "crates/xentinel-server",
     "crates/xentinel-helper",
     "crates/xentinel-service",
 ]

@@ -1,0 +1,92 @@
+pub mod auth;
+pub mod db;
+pub mod routes_admin;
+
+use std::sync::{Arc, Mutex};
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+use sysinfo::System;
+
+use crate::auth::LoginRateLimiter;
+use crate::db::Db;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub cookie_secure: bool,
+    pub login_limiter: LoginRateLimiter,
+    pub system_metrics: Arc<Mutex<System>>,
+}
+
+impl AppState {
+    pub fn new(db: Db, cookie_secure: bool) -> Self {
+        let mut system = System::new();
+        system.refresh_memory();
+        system.refresh_cpu_usage();
+        Self {
+            db,
+            cookie_secure,
+            login_limiter: LoginRateLimiter::default(),
+            system_metrics: Arc::new(Mutex::new(system)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(err: sqlx::Error) -> Self {
+        eprintln!("database error: {err}");
+        Self::internal("Terjadi kesalahan pada database server.")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+pub fn build_app(state: AppState) -> axum::Router {
+    routes_admin::router().with_state(state)
+}
