@@ -663,3 +663,165 @@ async fn releases_rbac_and_validation_reject_non_super_admin_and_traversal() {
         .unwrap();
     assert_eq!(bad_sig.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn offline_pending_device_receives_trigger_update_on_reconnect_and_failure_clears_downloading() {
+    let (app, state, addr, _guard) = setup_server().await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let super_cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+
+    // Enroll a device that stays OFFLINE during rollout.
+    let (offline_id, offline_sk) =
+        enroll_device(&app, &super_cookie, "LAP-OFFLINE-01", "FP-OFFLINE-01").await;
+    sqlx::query("UPDATE devices SET group_id = $2 WHERE id = $1")
+        .bind(offline_id)
+        .bind(CANARY_GROUP_ID)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+    // Upload a 200 KiB payload (> 64 KiB stream chunk) to verify multi-chunk streaming too.
+    let (rel_sk, _) = generate_keypair();
+    let large_payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+    let sha = sha256_hex(&large_payload);
+    let manifest = ReleaseManifest::signed("0.3.0", &sha, large_payload.len() as u64, &rel_sk);
+
+    let upload_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "version": "0.3.0",
+                        "sha256": sha,
+                        "signature_b64": manifest.signature,
+                        "binary_b64": STANDARD.encode(&large_payload)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_res.status(), StatusCode::CREATED);
+
+    // Streamed download returns exact bytes, Content-Length, and x-xentinel-sha256.
+    let dl_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agent/releases/0.3.0/binary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_res.status(), StatusCode::OK);
+    assert_eq!(
+        dl_res.headers().get(header::CONTENT_LENGTH).unwrap().to_str().unwrap(),
+        large_payload.len().to_string()
+    );
+    assert_eq!(
+        dl_res.headers().get("x-xentinel-sha256").unwrap().to_str().unwrap(),
+        sha
+    );
+    assert_eq!(body_bytes(dl_res).await, large_payload);
+
+    // Trigger canary rollout while device is offline.
+    let rollout_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases/0.3.0/rollout")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "target": "canary" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rollout_res.status(), StatusCode::OK);
+
+    // When the device later connects and finishes AuthOk, it immediately gets TriggerUpdate.
+    let mut ws = connect_ws(addr, offline_id, &offline_sk).await;
+    let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("reconnected pending device must receive TriggerUpdate")
+        .unwrap()
+        .unwrap();
+    match frame {
+        WsMessage::Text(text) => match serde_json::from_str::<ServerMessage>(&text).unwrap() {
+            ServerMessage::TriggerUpdate {
+                manifest: got,
+                download_url,
+            } => {
+                assert_eq!(got.version, "0.3.0");
+                assert_eq!(got.sha256, sha);
+                assert_eq!(download_url, "/api/v1/agent/releases/0.3.0/binary");
+            }
+            other => panic!("expected TriggerUpdate on reconnect, got {other:?}"),
+        },
+        other => panic!("unexpected ws frame: {other:?}"),
+    }
+
+    // Device reports Downloading, then update_failed (bad signature).
+    let downloading = AgentMessage::UpdateStatus(UpdateStatus {
+        version: "0.3.0".into(),
+        state: UpdateState::Downloading,
+        detail: None,
+        timestamp: Utc::now(),
+    });
+    ws.send(WsMessage::Text(serde_json::to_string(&downloading).unwrap().into()))
+        .await
+        .unwrap();
+    let failed = AgentMessage::Error {
+        code: "update_failed".into(),
+        message: "version=0.3.0; signature verification failed".into(),
+    };
+    ws.send(WsMessage::Text(serde_json::to_string(&failed).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (db_state, db_detail): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, detail FROM device_update_status WHERE device_id = $1 AND version = '0.3.0'",
+    )
+    .bind(offline_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(db_state, "pending", "must leave downloading state after failure");
+    assert_eq!(
+        db_detail.as_deref(),
+        Some("failed: signature verification failed")
+    );
+
+    let fail_audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE device_id = $1 AND action = 'device_update_failed'",
+    )
+    .bind(offline_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(fail_audit_count, 1);
+
+    let _ = ws.close(None).await;
+
+    // Reconnecting after failure must NOT auto-retry the failed release in a loop.
+    let mut ws2 = connect_ws(addr, offline_id, &offline_sk).await;
+    let retry_push = tokio::time::timeout(Duration::from_millis(250), ws2.next()).await;
+    assert!(
+        retry_push.is_err(),
+        "failed release must not auto-retry infinitely on reconnect"
+    );
+    let _ = ws2.close(None).await;
+}

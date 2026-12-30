@@ -27,9 +27,8 @@ use crate::session_mgr::{
 };
 use crate::shell::run_oneshot_command;
 use crate::updater::{
-    apply_staged_update, download_release_binary, load_release_pubkey, run_post_update_watchdog,
-    validate_release_version, UpdateOutcome, UpdatePaths, DEFAULT_CHECKIN_DEADLINE,
-    MAX_RELEASE_BINARY_BYTES,
+    apply_staged_update, download_release_binary, load_release_pubkey, validate_release_version,
+    UpdateOutcome, UpdatePaths, DEFAULT_CHECKIN_DEADLINE, MAX_RELEASE_BINARY_BYTES,
 };
 
 pub const DEFAULT_OFFLINE_QUEUE_MAX_BYTES: usize = 100 * 1024 * 1024;
@@ -237,6 +236,24 @@ pub struct WsLoopConfig {
     pub update_paths: UpdatePaths,
 }
 
+/// Persists an `AgentMessage` directly into `queue_dir`. Call ONLY when no
+/// `run_ws_loop` task is actively owning the same directory.
+pub fn persist_offline_message(
+    queue_dir: &std::path::Path,
+    queue_max_bytes: usize,
+    msg: &AgentMessage,
+) -> Result<()> {
+    let mut queue = OfflineQueue::open(queue_dir, queue_max_bytes)?;
+    queue.push(msg)
+}
+
+/// Optional handle connecting an early-boot startup update watchdog (created
+/// before `HelperBridge` / `wait_for_ws_config`) into `run_agent_runtime`.
+pub struct StartupWatchdogHandle {
+    pub checkin_tx: watch::Sender<bool>,
+    pub outcome_rx: watch::Receiver<Option<UpdateOutcome>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeExit {
     Shutdown,
@@ -257,6 +274,7 @@ pub async fn run_agent_runtime(
     cfg: WsLoopConfig,
     bridge: &mut HelperBridge,
     mut shutdown: watch::Receiver<bool>,
+    startup_watchdog: Option<StartupWatchdogHandle>,
 ) -> Result<RuntimeExit> {
     let server_url = cfg.server_url.clone();
     let agent_version = cfg.agent_version.clone();
@@ -268,9 +286,13 @@ pub async fn run_agent_runtime(
     let (outbound_binary_tx, outbound_binary_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_BIN_CAP);
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<WsControlEvent>();
     let (inbound_binary_tx, mut inbound_binary_rx) = mpsc::channel::<Vec<u8>>(INBOUND_BIN_CAP);
-    let (checkin_tx, checkin_rx) = watch::channel(false);
     let (restart_tx, mut restart_rx) = watch::channel(false);
     let update_in_progress = Arc::new(AtomicBool::new(false));
+
+    let (checkin_tx, mut watchdog_outcome_rx) = match startup_watchdog {
+        Some(sw) => (Some(sw.checkin_tx), Some(sw.outcome_rx)),
+        None => (None, None),
+    };
 
     let (ws_stop_tx, ws_stop_rx) = watch::channel(*shutdown.borrow());
     let ws_task = tokio::spawn(run_ws_loop(
@@ -284,45 +306,6 @@ pub async fn run_agent_runtime(
         ws_stop_rx,
     ));
 
-    let watchdog_task = if update_paths.pending_marker.exists() {
-        let wd_paths = update_paths.clone();
-        let wd_out = outbound_tx.clone();
-        let wd_restart = restart_tx.clone();
-        Some(tokio::spawn(async move {
-            match run_post_update_watchdog(wd_paths, checkin_rx, DEFAULT_CHECKIN_DEADLINE).await {
-                Ok(Some(UpdateOutcome::Confirmed { version })) => {
-                    let _ = wd_out
-                        .send(AgentMessage::UpdateStatus(UpdateStatus {
-                            version,
-                            state: UpdateState::Updated,
-                            detail: Some("post-update check-in confirmed".into()),
-                            timestamp: Utc::now(),
-                        }))
-                        .await;
-                }
-                Ok(Some(UpdateOutcome::RolledBack { version, reason })) => {
-                    let msg = AgentMessage::UpdateStatus(UpdateStatus {
-                        version,
-                        state: UpdateState::RolledBack,
-                        detail: Some(reason),
-                        timestamp: Utc::now(),
-                    });
-                    if let Ok(mut q) = OfflineQueue::open(&queue_dir, queue_max_bytes) {
-                        let _ = q.push(&msg);
-                    }
-                    let _ = wd_out.try_send(msg);
-                    let _ = wd_restart.send(true);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("xentinel-service update watchdog error: {err:#}");
-                }
-            }
-        }))
-    } else {
-        None
-    };
-
     let mut desktop_poll = tokio::time::interval(DESKTOP_POLL_INTERVAL);
     desktop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut inventory_timer = tokio::time::interval(INVENTORY_INTERVAL);
@@ -331,8 +314,36 @@ pub async fn run_agent_runtime(
 
     let mut active: Option<ActiveRemoteSession> = None;
     let mut exit_kind = RuntimeExit::Shutdown;
+    let mut pending_rollback_msg: Option<AgentMessage> = None;
 
-    loop {
+    let initial_outcome = watchdog_outcome_rx
+        .as_ref()
+        .and_then(|rx| rx.borrow().clone());
+    if let Some(outcome) = initial_outcome {
+        match outcome {
+            UpdateOutcome::Confirmed { version } => {
+                let _ = outbound_tx.try_send(AgentMessage::UpdateStatus(UpdateStatus {
+                    version,
+                    state: UpdateState::Updated,
+                    detail: Some("post-update check-in confirmed".into()),
+                    timestamp: Utc::now(),
+                }));
+                watchdog_outcome_rx = None;
+            }
+            UpdateOutcome::RolledBack { version, reason } => {
+                pending_rollback_msg = Some(AgentMessage::UpdateStatus(UpdateStatus {
+                    version,
+                    state: UpdateState::RolledBack,
+                    detail: Some(reason),
+                    timestamp: Utc::now(),
+                }));
+                exit_kind = RuntimeExit::RestartForUpdate;
+            }
+        }
+    }
+
+    while pending_rollback_msg.is_none() {
+        let has_watchdog = watchdog_outcome_rx.is_some();
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -343,6 +354,46 @@ pub async fn run_agent_runtime(
                 if *restart_rx.borrow() {
                     exit_kind = RuntimeExit::RestartForUpdate;
                     break;
+                }
+            }
+            changed = async {
+                if let Some(ref mut rx) = watchdog_outcome_rx {
+                    rx.changed().await
+                } else {
+                    std::future::pending().await
+                }
+            }, if has_watchdog => {
+                if changed.is_err() {
+                    watchdog_outcome_rx = None;
+                    continue;
+                }
+                let maybe_outcome = watchdog_outcome_rx
+                    .as_ref()
+                    .and_then(|rx| rx.borrow().clone());
+                if let Some(outcome) = maybe_outcome {
+                    watchdog_outcome_rx = None;
+                    match outcome {
+                        UpdateOutcome::Confirmed { version } => {
+                            let _ = outbound_tx
+                                .send(AgentMessage::UpdateStatus(UpdateStatus {
+                                    version,
+                                    state: UpdateState::Updated,
+                                    detail: Some("post-update check-in confirmed".into()),
+                                    timestamp: Utc::now(),
+                                }))
+                                .await;
+                        }
+                        UpdateOutcome::RolledBack { version, reason } => {
+                            pending_rollback_msg = Some(AgentMessage::UpdateStatus(UpdateStatus {
+                                version,
+                                state: UpdateState::RolledBack,
+                                detail: Some(reason),
+                                timestamp: Utc::now(),
+                            }));
+                            exit_kind = RuntimeExit::RestartForUpdate;
+                            break;
+                        }
+                    }
                 }
             }
             _ = desktop_poll.tick() => {
@@ -367,7 +418,9 @@ pub async fn run_agent_runtime(
                 };
                 match ev {
                     WsControlEvent::Connected => {
-                        let _ = checkin_tx.send(true);
+                        if let Some(ref tx) = checkin_tx {
+                            let _ = tx.send(true);
+                        }
                         inventory_timer.reset();
                         spawn_inventory_push(outbound_tx.clone());
                     }
@@ -474,8 +527,12 @@ pub async fn run_agent_runtime(
     let _ = ws_stop_tx.send(true);
     bridge.shutdown().await;
     let _ = ws_task.await;
-    if let Some(wd) = watchdog_task {
-        wd.abort();
+    // Persist rollback status strictly after ws_task exits so only one OfflineQueue
+    // writer ever touches `queue_dir` at a time.
+    if let Some(msg) = pending_rollback_msg {
+        if let Err(err) = persist_offline_message(&queue_dir, queue_max_bytes, &msg) {
+            eprintln!("xentinel-service failed to persist rollback status: {err:#}");
+        }
     }
     Ok(exit_kind)
 }
@@ -630,7 +687,7 @@ async fn handle_server_message(
             if let Err(err) = validate_release_version(&manifest.version) {
                 let _ = outbound_tx.try_send(AgentMessage::Error {
                     code: "update_invalid_version".into(),
-                    message: err.to_string(),
+                    message: format!("version={}; {err}", manifest.version),
                 });
                 return;
             }
@@ -647,9 +704,10 @@ async fn handle_server_message(
             let restart = restart_tx.clone();
             let guard = Arc::clone(update_in_progress);
             tokio::spawn(async move {
+                let version_label = manifest.version.clone();
                 let _ = tx
                     .send(AgentMessage::UpdateStatus(UpdateStatus {
-                        version: manifest.version.clone(),
+                        version: version_label.clone(),
                         state: UpdateState::Downloading,
                         detail: None,
                         timestamp: Utc::now(),
@@ -693,7 +751,7 @@ async fn handle_server_message(
                         let _ = tx
                             .send(AgentMessage::Error {
                                 code: "update_failed".into(),
-                                message: err.to_string(),
+                                message: format!("version={version_label}; {err}"),
                             })
                             .await;
                     }
@@ -1058,5 +1116,66 @@ mod tests {
         }
         assert!(saw_stop, "StopCapture was dropped");
         assert!(saw_disc, "Disconnected was dropped");
+    }
+
+    #[tokio::test]
+    async fn persist_rollback_after_ws_loop_exit_avoids_offline_queue_seq_collision() {
+        let dir = std::env::temp_dir().join(format!("xentinel-q-race-{}", Uuid::new_v4()));
+        let queue_dir = dir.join("queue");
+        let (sk, _) = xentinel_protocol::auth::generate_keypair();
+        let cfg = WsLoopConfig {
+            server_url: "http://127.0.0.1:1".into(),
+            device_id: Uuid::new_v4(),
+            signing_key: sk,
+            agent_version: "0.2.0".into(),
+            queue_dir: queue_dir.clone(),
+            queue_max_bytes: DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
+            update_paths: UpdatePaths::from_dirs(dir.join("install"), &dir),
+        };
+        let (outbound_tx, outbound_rx) = mpsc::channel::<AgentMessage>(8);
+        let (_bin_tx, outbound_binary_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (control_tx, _control_rx) = mpsc::unbounded_channel::<WsControlEvent>();
+        let (inbound_binary_tx, _inbound_binary_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let ws_task = tokio::spawn(run_ws_loop(
+            cfg,
+            WsMediaChannels {
+                outbound_rx,
+                outbound_binary_rx,
+                control_tx,
+                inbound_binary_tx,
+            },
+            stop_rx,
+        ));
+
+        outbound_tx
+            .send(AgentMessage::Error {
+                code: "queued_before_rollback".into(),
+                message: "keep-me".into(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = stop_tx.send(true);
+        let _ = ws_task.await.unwrap();
+
+        let rollback_msg = AgentMessage::UpdateStatus(UpdateStatus {
+            version: "0.2.0".into(),
+            state: UpdateState::RolledBack,
+            detail: Some("deadline expired".into()),
+            timestamp: Utc::now(),
+        });
+        persist_offline_message(&queue_dir, DEFAULT_OFFLINE_QUEUE_MAX_BYTES, &rollback_msg)
+            .expect("persist rollback after ws_task exit");
+
+        let mut reopened = OfflineQueue::open(&queue_dir, DEFAULT_OFFLINE_QUEUE_MAX_BYTES).unwrap();
+        assert_eq!(reopened.len(), 2, "both messages must survive without seq collision");
+        let first = reopened.pop_front().unwrap().unwrap();
+        let second = reopened.pop_front().unwrap().unwrap();
+        assert!(matches!(first, AgentMessage::Error { code, .. } if code == "queued_before_rollback"));
+        assert!(matches!(second, AgentMessage::UpdateStatus(st) if st.state == UpdateState::RolledBack));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

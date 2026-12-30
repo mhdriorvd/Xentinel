@@ -1,8 +1,9 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
 use tokio::sync::{mpsc, watch};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -10,16 +11,22 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 use xentinel_protocol::frames::decode_tile_frame;
-use xentinel_protocol::messages::{QualityPreset, RemoteMode};
+use xentinel_protocol::messages::{
+    AgentMessage, QualityPreset, RemoteMode, UpdateState, UpdateStatus,
+};
 use xentinel_service::config::AgentConfig;
 use xentinel_service::enroll::ensure_enrolled;
 use xentinel_service::session_mgr::{
     build_pipe_security_sddl, sibling_helper_exe, BridgeMode, HelperBridge, HelperCommand,
     HelperEvent,
 };
-use xentinel_service::updater::UpdatePaths;
+use xentinel_service::updater::{
+    await_post_update_watchdog, begin_post_update_watchdog, UpdateOutcome, UpdatePaths,
+    WatchdogStart, DEFAULT_CHECKIN_DEADLINE,
+};
 use xentinel_service::ws_client::{
-    run_agent_runtime, RuntimeExit, WsLoopConfig, DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
+    persist_offline_message, run_agent_runtime, RuntimeExit, StartupWatchdogHandle, WsLoopConfig,
+    DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
 };
 
 const SERVICE_NAME: &str = "XentinelService";
@@ -215,6 +222,94 @@ async fn run_spike_smoke() -> Result<()> {
     Ok(())
 }
 
+fn resolve_update_paths(data_dir: &Path) -> UpdatePaths {
+    let install_dir = std::env::var_os("XENTINEL_INSTALL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+        })
+        .unwrap_or_else(|| PathBuf::from(xentinel_service::updater::DEFAULT_INSTALL_DIR));
+    UpdatePaths::from_dirs(install_dir, data_dir)
+}
+
+fn persist_rollback_status(queue_dir: &Path, version: String, reason: String) {
+    let msg = AgentMessage::UpdateStatus(UpdateStatus {
+        version,
+        state: UpdateState::RolledBack,
+        detail: Some(reason),
+        timestamp: Utc::now(),
+    });
+    if let Err(err) = persist_offline_message(queue_dir, DEFAULT_OFFLINE_QUEUE_MAX_BYTES, &msg) {
+        eprintln!("xentinel-service failed to queue rollback status: {err:#}");
+    }
+}
+
+/// Checks `pending_update.json` synchronously on boot (before HelperBridge or
+/// config/enrollment retries) and spawns the 60s deadline task if pending.
+/// Returns `Ok(None)` if an immediate rollback occurred and the process should
+/// exit non-zero for restart.
+fn start_boot_watchdog(
+    data_dir: &Path,
+    shutdown_tx: watch::Sender<bool>,
+) -> Option<(Option<StartupWatchdogHandle>, tokio::task::JoinHandle<()>)> {
+    let update_paths = resolve_update_paths(data_dir);
+    let queue_dir = data_dir.join("queue");
+    match begin_post_update_watchdog(&update_paths, DEFAULT_CHECKIN_DEADLINE) {
+        Ok(WatchdogStart::None) => {
+            let noop = tokio::spawn(async {});
+            Some((None, noop))
+        }
+        Ok(WatchdogStart::RolledBackImmediately { version, reason }) => {
+            eprintln!("xentinel-service rolled back update {version} on boot: {reason}");
+            persist_rollback_status(&queue_dir, version, reason);
+            None
+        }
+        Ok(WatchdogStart::Pending {
+            version,
+            effective_deadline,
+        }) => {
+            let (checkin_tx, checkin_rx) = watch::channel(false);
+            let (outcome_tx, outcome_rx) = watch::channel(None);
+            let handle = tokio::spawn(async move {
+                match await_post_update_watchdog(
+                    update_paths,
+                    version,
+                    effective_deadline,
+                    checkin_rx,
+                )
+                .await
+                {
+                    Ok(Some(outcome)) => {
+                        let is_rollback = matches!(outcome, UpdateOutcome::RolledBack { .. });
+                        let _ = outcome_tx.send(Some(outcome));
+                        if is_rollback {
+                            let _ = shutdown_tx.send(true);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!("xentinel-service boot watchdog error: {err:#}");
+                    }
+                }
+            });
+            Some((
+                Some(StartupWatchdogHandle {
+                    checkin_tx,
+                    outcome_rx,
+                }),
+                handle,
+            ))
+        }
+        Err(err) => {
+            eprintln!("xentinel-service failed to inspect pending_update.json: {err:#}");
+            let noop = tokio::spawn(async {});
+            Some((None, noop))
+        }
+    }
+}
+
 async fn wait_for_ws_config(
     data_dir: PathBuf,
     apply_dacl: bool,
@@ -239,15 +334,7 @@ async fn wait_for_ws_config(
                 let mut cfg = AgentConfig::load_from_dir(&dir)?
                     .context("config.json disappeared during enrollment retry")?;
                 let (device_id, signing_key) = ensure_enrolled(&mut cfg, apply_dacl).await?;
-                let install_dir = std::env::var_os("XENTINEL_INSTALL_DIR")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::current_exe()
-                            .ok()
-                            .and_then(|p| p.parent().map(PathBuf::from))
-                    })
-                    .unwrap_or_else(|| PathBuf::from(xentinel_service::updater::DEFAULT_INSTALL_DIR));
-                let update_paths = UpdatePaths::from_dirs(install_dir, &dir);
+                let update_paths = resolve_update_paths(&dir);
                 Ok(WsLoopConfig {
                     server_url: cfg.server_url,
                     device_id,
@@ -266,6 +353,19 @@ async fn wait_for_ws_config(
 }
 
 async fn run_console() -> Result<()> {
+    let data_dir = std::env::var_os("XENTINEL_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(AgentConfig::default_path);
+    let queue_dir = data_dir.join("queue");
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // Critical: arm the rollback watchdog before HelperBridge and wait_for_ws_config.
+    let Some((startup_watchdog, watchdog_task)) = start_boot_watchdog(&data_dir, shutdown_tx.clone())
+    else {
+        std::process::exit(1);
+    };
+    let watchdog_outcome_probe = startup_watchdog.as_ref().map(|sw| sw.outcome_rx.clone());
+
     let mut bridge = HelperBridge::default_console()?;
     bridge.start_and_connect(CONNECT_TIMEOUT).await?;
     println!(
@@ -273,10 +373,6 @@ async fn run_console() -> Result<()> {
         bridge.pipe_name()
     );
 
-    let data_dir = std::env::var_os("XENTINEL_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(AgentConfig::default_path);
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let ctrl_c = tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         let _ = shutdown_tx.send(true);
@@ -287,8 +383,9 @@ async fn run_console() -> Result<()> {
             "xentinel-service connected runtime enabled for device {}",
             ws_cfg.device_id
         );
-        let res = run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx).await;
+        let res = run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx, startup_watchdog).await;
         ctrl_c.abort();
+        watchdog_task.abort();
         if matches!(res, Ok(RuntimeExit::RestartForUpdate)) {
             eprintln!("xentinel-service exiting with code 1 to complete staged update/rollback restart");
             std::process::exit(1);
@@ -296,12 +393,29 @@ async fn run_console() -> Result<()> {
         return res.map(|_| ());
     }
 
+    if let Some(UpdateOutcome::RolledBack { version, reason }) = watchdog_outcome_probe
+        .and_then(|rx| rx.borrow().clone())
+    {
+        ctrl_c.abort();
+        watchdog_task.abort();
+        bridge.shutdown().await;
+        persist_rollback_status(&queue_dir, version, reason);
+        std::process::exit(1);
+    }
+
     if !*shutdown_rx.borrow() {
         println!("xentinel-service config.json not found; running local helper idle mode");
         let _ = shutdown_rx.changed().await;
     }
     ctrl_c.abort();
+    watchdog_task.abort();
     bridge.shutdown().await;
+    if let Some(UpdateOutcome::RolledBack { version, reason }) = startup_watchdog
+        .and_then(|sw| sw.outcome_rx.borrow().clone())
+    {
+        persist_rollback_status(&queue_dir, version, reason);
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -344,17 +458,33 @@ fn run_windows_service() -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new().context("init tokio runtime")?;
     rt.block_on(async {
+        let data_dir = AgentConfig::default_path();
+        let queue_dir = data_dir.join("queue");
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Critical: arm the rollback watchdog before HelperBridge and wait_for_ws_config.
+        let Some((startup_watchdog, watchdog_task)) =
+            start_boot_watchdog(&data_dir, shutdown_tx.clone())
+        else {
+            std::process::exit(1);
+        };
+        let watchdog_outcome_probe = startup_watchdog.as_ref().map(|sw| sw.outcome_rx.clone());
+
         let mut bridge = match HelperBridge::default_service() {
             Ok(b) => b,
             Err(err) => {
                 eprintln!("xentinel-service init HelperBridge failed: {err:#}");
+                if let Some(UpdateOutcome::RolledBack { version, reason }) =
+                    watchdog_outcome_probe.and_then(|rx| rx.borrow().clone())
+                {
+                    persist_rollback_status(&queue_dir, version, reason);
+                    std::process::exit(1);
+                }
                 return;
             }
         };
         let _ = bridge.start_and_connect(CONNECT_TIMEOUT).await;
 
-        let data_dir = AgentConfig::default_path();
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let stopper = tokio::spawn(async move {
             let _ = stop_rx.recv().await;
             let _ = shutdown_tx.send(true);
@@ -364,7 +494,7 @@ fn run_windows_service() -> Result<()> {
         let ws_cfg = wait_for_ws_config(data_dir, true, &mut shutdown_rx).await;
         if let Some(ws_cfg) = ws_cfg {
             if matches!(
-                run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx).await,
+                run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx, startup_watchdog).await,
                 Ok(RuntimeExit::RestartForUpdate)
             ) {
                 restart_for_update = true;
@@ -394,8 +524,15 @@ fn run_windows_service() -> Result<()> {
                 }
             }
             bridge.shutdown().await;
+            if let Some(UpdateOutcome::RolledBack { version, reason }) =
+                watchdog_outcome_probe.and_then(|rx| rx.borrow().clone())
+            {
+                persist_rollback_status(&queue_dir, version, reason);
+                restart_for_update = true;
+            }
         }
         stopper.abort();
+        watchdog_task.abort();
 
         if restart_for_update {
             // Non-zero exit triggers Windows SCM Failure Restart into the swapped or restored binary.

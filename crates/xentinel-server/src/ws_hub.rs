@@ -557,6 +557,20 @@ async fn handle_agent_socket(
         return;
     }
 
+    if let Ok(Some(pending)) = db::find_pending_release_for_device(state.db.pool(), device_id).await
+    {
+        let trigger = ServerMessage::TriggerUpdate {
+            manifest: xentinel_protocol::auth::ReleaseManifest {
+                version: pending.version.clone(),
+                sha256: pending.sha256,
+                size_bytes: pending.size_bytes.max(0) as u64,
+                signature: pending.signature_b64,
+            },
+            download_url: format!("/api/v1/agent/releases/{}/binary", pending.version),
+        };
+        let _ = state.hub.try_send_to_device(device_id, &trigger);
+    }
+
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let _writer = tokio::spawn(async move {
         let mut pending_close: Option<(u16, String)> = None;
@@ -695,6 +709,40 @@ async fn handle_agent_socket(
                             .forward_remote_event(device_id, conn_id, Some(session_id), payload);
                     }
                     AgentMessage::Error { code, message } => {
+                        if code == "update_failed" || code == "update_invalid_version" {
+                            let (parsed_ver, reason) = parse_update_error_message(&message);
+                            let valid_ver = parsed_ver
+                                .filter(|v| crate::validate_release_version(v).is_ok());
+                            let recorded_ver = db::record_device_update_failure(
+                                state.db.pool(),
+                                device_id,
+                                valid_ver.as_deref(),
+                                reason,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .or(valid_ver);
+                            let _ = db::append_audit_log(
+                                state.db.pool(),
+                                db::NewAuditLog {
+                                    admin_id: None,
+                                    device_id: Some(device_id),
+                                    action: "device_update_failed",
+                                    target_type: Some("agent_release"),
+                                    target_id: recorded_ver.as_deref(),
+                                    target_label: recorded_ver.as_deref(),
+                                    detail: Some(reason),
+                                    ip_address: None,
+                                    details_json: serde_json::json!({
+                                        "code": code,
+                                        "version": recorded_ver,
+                                        "reason": reason,
+                                    }),
+                                },
+                            )
+                            .await;
+                        }
                         let payload = serde_json::json!({
                             "type": "agent_error",
                             "code": code,
@@ -794,6 +842,18 @@ async fn handle_agent_socket(
     // Do not abort `_writer`: unregister drops `out_tx`/`close_tx` so it exits
     // cleanly right after flushing any queued CloseFrame(4403/1000).
     state.hub.unregister(device_id, conn_id);
+}
+
+fn parse_update_error_message(message: &str) -> (Option<String>, &str) {
+    if let Some(rest) = message.strip_prefix("version=") {
+        if let Some((ver, detail)) = rest.split_once("; ") {
+            let trimmed_ver = ver.trim();
+            if !trimmed_ver.is_empty() {
+                return (Some(trimmed_ver.to_string()), detail.trim());
+            }
+        }
+    }
+    (None, message.trim())
 }
 
 pub fn truncate_ws_close_reason(reason: &str) -> String {

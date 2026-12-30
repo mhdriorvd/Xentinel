@@ -137,18 +137,21 @@ pub async fn download_release_binary(
     max_bytes: u64,
 ) -> Result<Vec<u8>> {
     let base = Url::parse(server_url.trim()).context("parse server_url")?;
-    let target = if download_url.starts_with('/') {
-        base.join(download_url).context("join relative download_url")?
+    let trimmed_url = download_url.trim();
+    if trimmed_url.starts_with("//") {
+        bail!("refusing protocol-relative release download URL");
+    }
+    let target = if trimmed_url.starts_with('/') {
+        base.join(trimmed_url).context("join relative download_url")?
     } else {
-        let parsed = Url::parse(download_url.trim()).context("parse download_url")?;
-        if parsed.scheme() != base.scheme()
-            || parsed.host_str() != base.host_str()
-            || parsed.port_or_known_default() != base.port_or_known_default()
-        {
-            bail!("refusing cross-origin release download URL");
-        }
-        parsed
+        Url::parse(trimmed_url).context("parse download_url")?
     };
+    if target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+    {
+        bail!("refusing cross-origin release download URL");
+    }
 
     let mut resp = client
         .get(target.clone())
@@ -224,17 +227,27 @@ pub fn apply_staged_update(
     Ok(marker)
 }
 
-/// Runs on startup to supervise `pending_update.json`. Confirms the update when
-/// `checkin_rx` becomes `true` before the deadline; automatically restores
-/// `backup_dir` if `crash_count >= 2`, `deadline_epoch` has elapsed, or check-in
-/// times out.
-pub async fn run_post_update_watchdog(
-    paths: UpdatePaths,
-    mut checkin_rx: watch::Receiver<bool>,
-    deadline: Duration,
-) -> Result<Option<UpdateOutcome>> {
+/// Result of the synchronous early-boot inspection of `pending_update.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchdogStart {
+    /// No pending update marker exists.
+    None,
+    /// Backup was restored synchronously (crash loop >= 2 or expired deadline).
+    RolledBackImmediately { version: String, reason: String },
+    /// Marker incremented on disk; caller must spawn `await_post_update_watchdog`.
+    Pending {
+        version: String,
+        effective_deadline: Duration,
+    },
+}
+
+/// Synchronously checks `pending_update.json` on service boot (before spawning
+/// helper processes or retrying config/enrollment), increments `crash_count`,
+/// and enforces immediate rollback if `crash_count >= 2` or `deadline_epoch`
+/// has elapsed.
+pub fn begin_post_update_watchdog(paths: &UpdatePaths, deadline: Duration) -> Result<WatchdogStart> {
     if !paths.pending_marker.exists() {
-        return Ok(None);
+        return Ok(WatchdogStart::None);
     }
 
     let raw = std::fs::read_to_string(&paths.pending_marker)
@@ -249,32 +262,54 @@ pub async fn run_post_update_watchdog(
         .context("persist incremented crash_count")?;
 
     if marker.crash_count >= MAX_CRASH_COUNT_BEFORE_ROLLBACK {
-        return Ok(Some(perform_rollback(
-            &paths,
+        let outcome = perform_rollback(
+            paths,
             &marker.to_version,
-            format!(
-                "crash loop detected (crash_count={})",
-                marker.crash_count
-            ),
-        )?));
+            format!("crash loop detected (crash_count={})", marker.crash_count),
+        )?;
+        return match outcome {
+            UpdateOutcome::RolledBack { version, reason } => {
+                Ok(WatchdogStart::RolledBackImmediately { version, reason })
+            }
+            UpdateOutcome::Confirmed { .. } => unreachable!(),
+        };
     }
 
     let now_epoch = Utc::now().timestamp();
     if now_epoch >= marker.deadline_epoch {
-        return Ok(Some(perform_rollback(
-            &paths,
+        let outcome = perform_rollback(
+            paths,
             &marker.to_version,
             "post-update check-in deadline expired".into(),
-        )?));
-    }
-
-    if *checkin_rx.borrow() {
-        return Ok(Some(confirm_update(&paths, &marker.to_version)));
+        )?;
+        return match outcome {
+            UpdateOutcome::RolledBack { version, reason } => {
+                Ok(WatchdogStart::RolledBackImmediately { version, reason })
+            }
+            UpdateOutcome::Confirmed { .. } => unreachable!(),
+        };
     }
 
     let remaining_epoch =
         Duration::from_secs((marker.deadline_epoch - now_epoch).max(1) as u64);
     let effective_deadline = deadline.min(remaining_epoch);
+    Ok(WatchdogStart::Pending {
+        version: marker.to_version,
+        effective_deadline,
+    })
+}
+
+/// Awaits check-in confirmation up to `effective_deadline` after
+/// `begin_post_update_watchdog` returns `WatchdogStart::Pending`.
+pub async fn await_post_update_watchdog(
+    paths: UpdatePaths,
+    version: String,
+    effective_deadline: Duration,
+    mut checkin_rx: watch::Receiver<bool>,
+) -> Result<Option<UpdateOutcome>> {
+    if *checkin_rx.borrow() {
+        return Ok(Some(confirm_update(&paths, &version)));
+    }
 
     let wait_result = tokio::time::timeout(effective_deadline, async {
         loop {
@@ -289,7 +324,7 @@ pub async fn run_post_update_watchdog(
     .await;
 
     match wait_result {
-        Ok(true) => Ok(Some(confirm_update(&paths, &marker.to_version))),
+        Ok(true) => Ok(Some(confirm_update(&paths, &version))),
         Ok(false) => {
             // Sender dropped before check-in (e.g. abrupt shutdown/crash); keep marker
             // on disk so the next boot increments crash_count and rolls back at >= 2.
@@ -297,12 +332,33 @@ pub async fn run_post_update_watchdog(
         }
         Err(_) => Ok(Some(perform_rollback(
             &paths,
-            &marker.to_version,
+            &version,
             format!(
                 "post-update check-in timed out after {}ms",
                 effective_deadline.as_millis()
             ),
         )?)),
+    }
+}
+
+/// Runs on startup to supervise `pending_update.json`. Confirms the update when
+/// `checkin_rx` becomes `true` before the deadline; automatically restores
+/// `backup_dir` if `crash_count >= 2`, `deadline_epoch` has elapsed, or check-in
+/// times out.
+pub async fn run_post_update_watchdog(
+    paths: UpdatePaths,
+    checkin_rx: watch::Receiver<bool>,
+    deadline: Duration,
+) -> Result<Option<UpdateOutcome>> {
+    match begin_post_update_watchdog(&paths, deadline)? {
+        WatchdogStart::None => Ok(None),
+        WatchdogStart::RolledBackImmediately { version, reason } => {
+            Ok(Some(UpdateOutcome::RolledBack { version, reason }))
+        }
+        WatchdogStart::Pending {
+            version,
+            effective_deadline,
+        } => await_post_update_watchdog(paths, version, effective_deadline, checkin_rx).await,
     }
 }
 
@@ -689,5 +745,76 @@ mod tests {
             );
         }
         assert!(validate_release_version(&"1".repeat(65)).is_err());
+    }
+
+    #[tokio::test]
+    async fn download_release_binary_rejects_protocol_relative_and_cross_origin_urls() {
+        let client = reqwest::Client::new();
+        for bad_url in [
+            "//evil.example.com/payload.exe",
+            " //evil.example.com/payload.exe",
+            "https://evil.example.com/api/v1/agent/releases/0.2.0/binary",
+            "http://127.0.0.1:9999/api/v1/agent/releases/0.2.0/binary",
+            "/\\evil.example.com/payload.exe",
+        ] {
+            let err = download_release_binary(
+                &client,
+                "https://xentinel.example.com",
+                bad_url,
+                MAX_RELEASE_BINARY_BYTES,
+            )
+            .await
+            .expect_err(&format!("expected URL '{bad_url}' to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("protocol-relative") || msg.contains("cross-origin"),
+                "unexpected error for '{bad_url}': {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn begin_post_update_watchdog_increments_and_rolls_back_synchronously_before_runtime() {
+        let (root, paths) = make_temp_paths();
+        let old_bytes = b"good-v0.1.0";
+        let new_bytes = b"broken-v0.2.0";
+        std::fs::write(paths.live_binary(), old_bytes).unwrap();
+        let (sk, pk) = generate_keypair();
+        let manifest = ReleaseManifest::signed(
+            "0.2.0",
+            sha256_hex(new_bytes),
+            new_bytes.len() as u64,
+            &sk,
+        );
+        apply_staged_update(
+            &paths,
+            &manifest,
+            new_bytes,
+            &pk,
+            "0.1.0",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        // First boot increments crash_count to 1 synchronously without needing runtime.
+        let first = begin_post_update_watchdog(&paths, Duration::from_secs(60)).unwrap();
+        assert!(matches!(
+            first,
+            WatchdogStart::Pending { ref version, .. } if version == "0.2.0"
+        ));
+        let marker: PendingUpdateMarker =
+            serde_json::from_slice(&std::fs::read(&paths.pending_marker).unwrap()).unwrap();
+        assert_eq!(marker.crash_count, 1);
+
+        // Second boot rolls back immediately before HelperBridge or config retries run.
+        let second = begin_post_update_watchdog(&paths, Duration::from_secs(60)).unwrap();
+        assert!(matches!(
+            second,
+            WatchdogStart::RolledBackImmediately { ref version, .. } if version == "0.2.0"
+        ));
+        assert_eq!(std::fs::read(paths.live_binary()).unwrap(), old_bytes);
+        assert!(!paths.pending_marker.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
