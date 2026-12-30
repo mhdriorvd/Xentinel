@@ -7,14 +7,17 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { DevicesPage } from "./pages/DevicesPage";
 import { DeviceDetailPage } from "./pages/DeviceDetailPage";
 import { AuditLogPage, SettingsPage } from "./pages/AuditSettingsPage";
-import {
-  PhasePlaceholderPage,
-  ReleasesStubPage,
-  RemoteConsoleStubPage,
-} from "./pages/StubPages";
+import { RemoteConsolePage } from "./pages/RemoteConsolePage";
+import { PhasePlaceholderPage, ReleasesStubPage } from "./pages/StubPages";
 import type { ReactNode } from "react";
 
-function ProtectedLayout({ children }: { children: ReactNode }) {
+function ProtectedLayout({
+  children,
+  fullscreen = false,
+}: {
+  children: ReactNode;
+  fullscreen?: boolean;
+}) {
   const { status, error, retry } = useAuth();
 
   if (status === "loading") {
@@ -65,6 +68,10 @@ function ProtectedLayout({ children }: { children: ReactNode }) {
     );
   }
 
+  if (fullscreen) {
+    return <>{children}</>;
+  }
+
   return <AppShell>{children}</AppShell>;
 }
 
@@ -99,8 +106,8 @@ export function AppRoutes() {
       <Route
         path="/remote/:id"
         element={
-          <ProtectedLayout>
-            <RemoteConsoleStubPage />
+          <ProtectedLayout fullscreen>
+            <RemoteConsolePage />
           </ProtectedLayout>
         }
       />
