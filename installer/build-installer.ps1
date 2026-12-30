@@ -133,6 +133,27 @@ function Get-OrCreatePfxPassword {
     return (ConvertTo-SecureString -String $generated -AsPlainText -Force)
 }
 
+function Set-CertDirRestrictedAcl {
+    param([string]$Path)
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sids = @("S-1-5-18", "S-1-5-32-544", $currentSid) | Select-Object -Unique
+    $dirGrants = $sids | ForEach-Object { "*${_}:(OI)(CI)F" }
+    # Locale-independent well-known SIDs: S-1-5-18 = SYSTEM, S-1-5-32-544 = BUILTIN\Administrators.
+    & icacls.exe $Path /inheritance:r /grant:r @dirGrants | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls.exe failed on certificate directory '$Path' with exit code $LASTEXITCODE."
+    }
+
+    # Ensure any pre-existing files in the directory also lose inherited read ACEs.
+    $fileGrants = $sids | ForEach-Object { "*${_}:F" }
+    Get-ChildItem -LiteralPath $Path -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        & icacls.exe $_.FullName /inheritance:r /grant:r @fileGrants | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls.exe failed on certificate file '$($_.FullName)' with exit code $LASTEXITCODE."
+        }
+    }
+}
+
 function Initialize-InternalCertificates {
     param(
         [string]$Dir,
@@ -140,6 +161,7 @@ function Initialize-InternalCertificates {
         [string]$LeafSubject
     )
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    Set-CertDirRestrictedAcl -Path $Dir
 
     $rootCerPath = Join-Path $Dir "xentinel-root-ca.cer"
     $rootPfxPath = Join-Path $Dir "xentinel-root-ca.pfx"
@@ -195,6 +217,8 @@ function Initialize-InternalCertificates {
         Export-PfxCertificate -Cert $leafCert -FilePath $leafPfxPath -Password $pfxPassword | Out-Null
     }
 
+    Write-Warning "Security: '$Dir' holds the Root CA private key (xentinel-root-ca.pfx), Authenticode key (xentinel-codesign.pfx), and .pfx-password. Access is restricted to current user, SYSTEM, and Administrators. Move xentinel-root-ca.pfx to offline encrypted storage once leaf certificates are issued."
+
     return [PSCustomObject]@{
         RootCerPath    = $rootCerPath
         LeafCert       = $leafCert
@@ -234,7 +258,8 @@ function Build-IExpressPackage {
         throw "iexpress.exe not found on this machine. Re-run with -SkipIExpress to output the staged installer folder."
     }
 
-    $sedPath = Join-Path $EffectiveOutputDir "xentinel-setup.sed"
+    $sedFileName = "xentinel-setup.sed"
+    $sedPath = Join-Path $EffectiveOutputDir $sedFileName
     $stagingWithSlash = $StagingDir.TrimEnd('\') + '\'
 
     $fileRefs = New-Object System.Collections.Generic.List[string]
@@ -285,7 +310,15 @@ function Build-IExpressPackage {
 
     Write-Utf8NoBom -Path $sedPath -Content ($sedLines -join "`r`n")
     Write-Step "Building self-extracting installer via IExpress..."
-    $proc = Start-Process -FilePath $iexpress.Source -ArgumentList @("/N", $sedPath) -Wait -PassThru -NoNewWindow
+    # Pass a space-free relative .sed filename via -WorkingDirectory because
+    # iexpress.exe fails or hangs on quoted/spaced absolute /N paths, while
+    # TargetName and SourceFiles0 inside the .sed accept spaces cleanly.
+    $proc = Start-Process -FilePath $iexpress.Source `
+        -ArgumentList @("/N", "/Q", $sedFileName) `
+        -WorkingDirectory $EffectiveOutputDir `
+        -Wait `
+        -PassThru `
+        -NoNewWindow
     if ($proc.ExitCode -ne 0) {
         throw "iexpress.exe exited with code $($proc.ExitCode)."
     }

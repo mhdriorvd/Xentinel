@@ -198,6 +198,7 @@ if (-not $preserveExistingConfig -and [string]::IsNullOrWhiteSpace($cfg.Enrollme
 }
 
 if ($ValidateOnly) {
+    $serviceBinaryPathName = "`"$(Join-Path $InstallDir $ServiceExeName)`""
     Write-Step "Validation succeeded (ValidateOnly mode: no system changes made)."
     [PSCustomObject]@{
         ServerUrl               = $cfg.ServerUrl
@@ -208,6 +209,7 @@ if ($ValidateOnly) {
         RootCertPath            = $effectiveCertPath
         PreserveExistingConfig  = $preserveExistingConfig
         InstallDir              = $InstallDir
+        ServiceImagePath        = $serviceBinaryPathName
         DataDir                 = $DataDir
     }
     exit 0
@@ -260,23 +262,27 @@ if ($preserveExistingConfig) {
     }
 }
 
-# 8. Register or update XentinelService with auto-start and failure restarts.
+# 8. Register or update XentinelService with a properly quoted ImagePath,
+#    auto-start, and failure restarts. New-Service calls CreateServiceW directly
+#    so quotes around "C:\Program Files\..." are preserved in the registry
+#    (sc.exe invoked from PowerShell 5.1 strips outer quotes).
 $serviceExeDest = Join-Path $InstallDir $ServiceExeName
-$binPathArg = "`"$serviceExeDest`""
+$serviceBinaryPathName = "`"$serviceExeDest`""
+$serviceDisplayName = "Xentinel Endpoint Service"
+$serviceDescription = "Xentinel remote management, hardware inventory, and signed auto-update service."
 if ($serviceExists) {
     Write-Step "Updating Windows Service '$ServiceName'..."
-    & sc.exe config $ServiceName binPath= $binPathArg start= auto DisplayName= "Xentinel Endpoint Service" | Out-Null
+    $serviceRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+    Set-ItemProperty -LiteralPath $serviceRegPath -Name "ImagePath" -Value $serviceBinaryPathName -Type ExpandString
+    Set-ItemProperty -LiteralPath $serviceRegPath -Name "DisplayName" -Value $serviceDisplayName -Type String
+    Set-Service -Name $ServiceName -StartupType Automatic -Description $serviceDescription
 } else {
     Write-Step "Creating Windows Service '$ServiceName'..."
-    & sc.exe create $ServiceName binPath= $binPathArg start= auto DisplayName= "Xentinel Endpoint Service" | Out-Null
-}
-if ($LASTEXITCODE -ne 0) {
-    throw "sc.exe create/config failed for $ServiceName with exit code $LASTEXITCODE."
-}
-
-& sc.exe description $ServiceName "Xentinel remote management, hardware inventory, and signed auto-update service." | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "sc.exe description failed for $ServiceName with exit code $LASTEXITCODE."
+    New-Service -Name $ServiceName `
+        -BinaryPathName $serviceBinaryPathName `
+        -DisplayName $serviceDisplayName `
+        -StartupType Automatic `
+        -Description $serviceDescription | Out-Null
 }
 
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
