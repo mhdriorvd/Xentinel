@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod db;
 pub mod routes_admin;
+pub mod routes_agent;
+pub mod ws_hub;
 
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +14,7 @@ use sysinfo::System;
 
 use crate::auth::LoginRateLimiter;
 use crate::db::Db;
+use crate::ws_hub::AgentHub;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,6 +22,7 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub login_limiter: LoginRateLimiter,
     pub system_metrics: Arc<Mutex<System>>,
+    pub hub: AgentHub,
 }
 
 impl AppState {
@@ -31,6 +35,7 @@ impl AppState {
             cookie_secure,
             login_limiter: LoginRateLimiter::default(),
             system_metrics: Arc::new(Mutex::new(system)),
+            hub: AgentHub::new(),
         }
     }
 }
@@ -61,6 +66,10 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, message)
     }
@@ -88,5 +97,8 @@ impl IntoResponse for ApiError {
 }
 
 pub fn build_app(state: AppState) -> axum::Router {
-    routes_admin::router().with_state(state)
+    routes_admin::router()
+        .merge(routes_agent::router())
+        .merge(ws_hub::router())
+        .with_state(state)
 }

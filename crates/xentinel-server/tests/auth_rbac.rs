@@ -15,10 +15,28 @@ fn test_database_url() -> String {
 }
 
 static TEST_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const TEST_DB_ADVISORY_LOCK_KEY: i64 = 88_421_005;
 
-async fn setup_app() -> (axum::Router, Db, tokio::sync::MutexGuard<'static, ()>) {
-    let guard = TEST_DB_LOCK.lock().await;
-    let db = Db::connect(&test_database_url())
+struct TestDbGuard {
+    _lock_conn: sqlx::PgConnection,
+    _local: tokio::sync::MutexGuard<'static, ()>,
+}
+
+async fn setup_app() -> (axum::Router, Db, TestDbGuard) {
+    use sqlx::Connection;
+
+    let local = TEST_DB_LOCK.lock().await;
+    let url = test_database_url();
+    let mut lock_conn = sqlx::PgConnection::connect(&url)
+        .await
+        .expect("connect advisory lock conn");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(TEST_DB_ADVISORY_LOCK_KEY)
+        .execute(&mut lock_conn)
+        .await
+        .expect("acquire postgres test lock");
+
+    let db = Db::connect(&url)
         .await
         .expect("connect to local PostgreSQL test database");
     db.migrate().await.expect("run migrations");
@@ -32,7 +50,14 @@ async fn setup_app() -> (axum::Router, Db, tokio::sync::MutexGuard<'static, ()>)
 
     let state = AppState::new(db.clone(), false);
     let app = build_app(state);
-    (app, db, guard)
+    (
+        app,
+        db,
+        TestDbGuard {
+            _lock_conn: lock_conn,
+            _local: local,
+        },
+    )
 }
 
 async fn body_json(response: axum::response::Response) -> Value {

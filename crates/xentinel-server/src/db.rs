@@ -4,6 +4,8 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use xentinel_protocol::messages::HardwareInventory;
+
 use crate::auth::{hash_password, AdminRole};
 
 #[derive(Clone)]
@@ -271,4 +273,412 @@ pub async fn device_counts(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
     )
     .fetch_one(pool)
     .await
+}
+
+pub const DEFAULT_DEVICE_GROUP_ID: Uuid = Uuid::from_u128(1);
+
+#[derive(Debug, Clone, FromRow)]
+pub struct EnrollmentTokenRow {
+    pub id: Uuid,
+    pub label: String,
+    pub token_prefix: String,
+    pub max_uses: Option<i32>,
+    pub used_count: i32,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked: bool,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DeviceRow {
+    pub id: Uuid,
+    pub hardware_fingerprint: String,
+    pub public_key: String,
+    pub hostname: String,
+    pub last_user: Option<String>,
+    pub os_edition: Option<String>,
+    pub os_build: Option<String>,
+    pub agent_version: Option<String>,
+    pub group_name: Option<String>,
+    pub revoked: bool,
+    pub revoked_reason: Option<String>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub screen_locked: bool,
+    pub idle_seconds: Option<i64>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub inventory_json: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DeviceAuthRow {
+    pub id: Uuid,
+    pub public_key: String,
+    pub revoked: bool,
+}
+
+#[derive(Debug)]
+pub enum EnrollTxError {
+    InvalidToken(&'static str),
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for EnrollTxError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+pub struct EnrollParams<'a> {
+    pub token_hash: &'a str,
+    pub hardware_fingerprint: &'a str,
+    pub public_key_b64: &'a str,
+    pub hostname: &'a str,
+    pub agent_version: &'a str,
+    pub last_user: Option<&'a str>,
+    pub os_edition: Option<&'a str>,
+    pub os_build: Option<&'a str>,
+    pub inventory_json: Option<&'a Value>,
+    pub ip_address: &'a str,
+}
+
+pub struct EnrollOutcome {
+    pub device_id: Uuid,
+    pub rotated_existing: bool,
+}
+
+pub async fn insert_enrollment_token(
+    pool: &PgPool,
+    label: &str,
+    token_prefix: &str,
+    token_hash: &str,
+    max_uses: Option<i32>,
+    expires_at: Option<DateTime<Utc>>,
+    created_by_id: Uuid,
+) -> Result<EnrollmentTokenRow, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query_as::<_, EnrollmentTokenRow>(
+        "WITH inserted AS (
+            INSERT INTO enrollment_tokens
+                (id, label, token_prefix, token_hash, group_id, max_uses, expires_at, created_by)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id, label, token_prefix, max_uses, used_count, expires_at, revoked, created_by, created_at
+         )
+         SELECT i.id, i.label, i.token_prefix, i.max_uses, i.used_count, i.expires_at, i.revoked,
+                a.email AS created_by, i.created_at
+         FROM inserted i
+         LEFT JOIN admins a ON a.id = i.created_by",
+    )
+    .bind(id)
+    .bind(label)
+    .bind(token_prefix)
+    .bind(token_hash)
+    .bind(DEFAULT_DEVICE_GROUP_ID)
+    .bind(max_uses)
+    .bind(expires_at)
+    .bind(created_by_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn list_enrollment_tokens(pool: &PgPool) -> Result<Vec<EnrollmentTokenRow>, sqlx::Error> {
+    sqlx::query_as::<_, EnrollmentTokenRow>(
+        "SELECT t.id, t.label, t.token_prefix, t.max_uses, t.used_count, t.expires_at, t.revoked,
+                a.email AS created_by, t.created_at
+         FROM enrollment_tokens t
+         LEFT JOIN admins a ON a.id = t.created_by
+         ORDER BY t.created_at DESC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn revoke_enrollment_token(
+    pool: &PgPool,
+    token_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "UPDATE enrollment_tokens SET revoked = TRUE WHERE id = $1 RETURNING label",
+    )
+    .bind(token_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Validates and consumes an enrollment token atomically (`FOR UPDATE`), upserts the
+/// device by `hardware_fingerprint` (rotating `public_key` on reinstall without
+/// duplicating the device), and writes `device_enrolled` to `audit_logs`.
+pub async fn enroll_device_tx(
+    pool: &PgPool,
+    params: EnrollParams<'_>,
+) -> Result<EnrollOutcome, EnrollTxError> {
+    let mut tx = pool.begin().await?;
+
+    #[derive(FromRow)]
+    struct LockedToken {
+        id: Uuid,
+        label: String,
+        group_id: Option<Uuid>,
+        max_uses: Option<i32>,
+        used_count: i32,
+        expires_at: Option<DateTime<Utc>>,
+        revoked: bool,
+    }
+
+    let token = sqlx::query_as::<_, LockedToken>(
+        "SELECT id, label, group_id, max_uses, used_count, expires_at, revoked
+         FROM enrollment_tokens
+         WHERE token_hash = $1
+         FOR UPDATE",
+    )
+    .bind(params.token_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(EnrollTxError::InvalidToken(
+        "Token enrollment tidak valid.",
+    ))?;
+
+    if token.revoked {
+        return Err(EnrollTxError::InvalidToken(
+            "Token enrollment sudah dicabut.",
+        ));
+    }
+    if let Some(exp) = token.expires_at {
+        if exp <= Utc::now() {
+            return Err(EnrollTxError::InvalidToken(
+                "Token enrollment sudah kedaluwarsa.",
+            ));
+        }
+    }
+    if let Some(max_uses) = token.max_uses {
+        if token.used_count >= max_uses {
+            return Err(EnrollTxError::InvalidToken(
+                "Kuota penggunaan token enrollment sudah habis.",
+            ));
+        }
+    }
+
+    let new_id = Uuid::new_v4();
+    let group_id = token.group_id.unwrap_or(DEFAULT_DEVICE_GROUP_ID);
+    let has_inventory = params.inventory_json.is_some();
+    let inv_value = params
+        .inventory_json
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let (device_id, rotated_existing): (Uuid, bool) = sqlx::query_as(
+        "INSERT INTO devices (
+            id, hardware_fingerprint, public_key, hostname, last_user,
+            os_edition, os_build, agent_version, group_id, revoked,
+            revoked_reason, revoked_at, last_seen_at, inventory_json
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, NULL, NULL, NOW(), $10)
+         ON CONFLICT (hardware_fingerprint) DO UPDATE SET
+            public_key = EXCLUDED.public_key,
+            hostname = EXCLUDED.hostname,
+            last_user = COALESCE(EXCLUDED.last_user, devices.last_user),
+            os_edition = COALESCE(EXCLUDED.os_edition, devices.os_edition),
+            os_build = COALESCE(EXCLUDED.os_build, devices.os_build),
+            agent_version = EXCLUDED.agent_version,
+            group_id = COALESCE(devices.group_id, EXCLUDED.group_id),
+            revoked = FALSE,
+            revoked_reason = NULL,
+            revoked_at = NULL,
+            last_seen_at = NOW(),
+            inventory_json = CASE WHEN $11 THEN EXCLUDED.inventory_json ELSE devices.inventory_json END
+         RETURNING id, (xmax <> 0) AS rotated_existing",
+    )
+    .bind(new_id)
+    .bind(params.hardware_fingerprint)
+    .bind(params.public_key_b64)
+    .bind(params.hostname)
+    .bind(params.last_user)
+    .bind(params.os_edition)
+    .bind(params.os_build)
+    .bind(params.agent_version)
+    .bind(group_id)
+    .bind(&inv_value)
+    .bind(has_inventory)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE enrollment_tokens SET used_count = used_count + 1 WHERE id = $1")
+        .bind(token.id)
+        .execute(&mut *tx)
+        .await?;
+
+    let detail = if rotated_existing {
+        "re-enrolled existing device (public key rotated)"
+    } else {
+        "new device enrolled"
+    };
+    let audit_id = Uuid::new_v4();
+    let details_json = serde_json::json!({
+        "token_id": token.id,
+        "token_label": token.label,
+        "hardware_fingerprint": params.hardware_fingerprint,
+        "rotated_existing": rotated_existing,
+        "agent_version": params.agent_version,
+    });
+    sqlx::query(
+        "INSERT INTO audit_logs
+            (id, admin_id, device_id, action, target_type, target_id, target_label, detail, ip_address, details_json)
+         VALUES ($1, NULL, $2, 'device_enrolled', 'device', $3, $4, $5, $6, $7)",
+    )
+    .bind(audit_id)
+    .bind(device_id)
+    .bind(device_id.to_string())
+    .bind(params.hostname)
+    .bind(detail)
+    .bind(params.ip_address)
+    .bind(details_json)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(EnrollOutcome {
+        device_id,
+        rotated_existing,
+    })
+}
+
+pub async fn find_device_auth(
+    pool: &PgPool,
+    device_id: Uuid,
+) -> Result<Option<DeviceAuthRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceAuthRow>(
+        "SELECT id, public_key, revoked FROM devices WHERE id = $1",
+    )
+    .bind(device_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn is_device_revoked(pool: &PgPool, device_id: Uuid) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>("SELECT revoked FROM devices WHERE id = $1")
+        .bind(device_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn list_devices(pool: &PgPool) -> Result<Vec<DeviceRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceRow>(
+        "SELECT d.id, d.hardware_fingerprint, d.public_key, d.hostname, d.last_user,
+                d.os_edition, d.os_build, d.agent_version, g.name AS group_name,
+                d.revoked, d.revoked_reason, d.revoked_at, d.screen_locked,
+                d.idle_seconds, d.last_seen_at, d.inventory_json, d.created_at
+         FROM devices d
+         LEFT JOIN device_groups g ON g.id = d.group_id
+         ORDER BY d.hostname ASC, d.created_at DESC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_device(pool: &PgPool, device_id: Uuid) -> Result<Option<DeviceRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceRow>(
+        "SELECT d.id, d.hardware_fingerprint, d.public_key, d.hostname, d.last_user,
+                d.os_edition, d.os_build, d.agent_version, g.name AS group_name,
+                d.revoked, d.revoked_reason, d.revoked_at, d.screen_locked,
+                d.idle_seconds, d.last_seen_at, d.inventory_json, d.created_at
+         FROM devices d
+         LEFT JOIN device_groups g ON g.id = d.group_id
+         WHERE d.id = $1",
+    )
+    .bind(device_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn revoke_device(
+    pool: &PgPool,
+    device_id: Uuid,
+    reason: Option<&str>,
+) -> Result<Option<DeviceRow>, sqlx::Error> {
+    let updated = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE devices
+         SET revoked = TRUE, revoked_reason = $2, revoked_at = NOW()
+         WHERE id = $1
+         RETURNING id",
+    )
+    .bind(device_id)
+    .bind(reason)
+    .fetch_optional(pool)
+    .await?;
+
+    if updated.is_none() {
+        return Ok(None);
+    }
+    find_device(pool, device_id).await
+}
+
+pub async fn mark_device_seen(pool: &PgPool, device_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE devices SET last_seen_at = NOW() WHERE id = $1 AND revoked = FALSE")
+        .bind(device_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_device_heartbeat(
+    pool: &PgPool,
+    device_id: Uuid,
+    agent_version: &str,
+    active_user: Option<&str>,
+    screen_locked: bool,
+    idle_seconds: u64,
+    uptime_seconds: u64,
+) -> Result<(), sqlx::Error> {
+    let idle_i64 = i64::try_from(idle_seconds).unwrap_or(i64::MAX);
+    let uptime_patch = serde_json::json!({ "uptime_seconds": uptime_seconds });
+    sqlx::query(
+        "UPDATE devices
+         SET agent_version = $2,
+             last_user = COALESCE($3, last_user),
+             screen_locked = $4,
+             idle_seconds = $5,
+             last_seen_at = NOW(),
+             inventory_json = inventory_json || $6
+         WHERE id = $1 AND revoked = FALSE",
+    )
+    .bind(device_id)
+    .bind(agent_version)
+    .bind(active_user)
+    .bind(screen_locked)
+    .bind(idle_i64)
+    .bind(uptime_patch)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn update_device_inventory(
+    pool: &PgPool,
+    device_id: Uuid,
+    inv: &HardwareInventory,
+) -> Result<(), sqlx::Error> {
+    let inventory_json = serde_json::to_value(inv).unwrap_or_else(|_| serde_json::json!({}));
+    sqlx::query(
+        "UPDATE devices
+         SET hostname = $2,
+             last_user = COALESCE($3, last_user),
+             os_edition = $4,
+             os_build = $5,
+             agent_version = $6,
+             inventory_json = $7,
+             last_seen_at = NOW()
+         WHERE id = $1 AND revoked = FALSE",
+    )
+    .bind(device_id)
+    .bind(&inv.hostname)
+    .bind(inv.last_user.as_deref())
+    .bind(&inv.os_edition)
+    .bind(&inv.os_build)
+    .bind(&inv.agent_version)
+    .bind(inventory_json)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

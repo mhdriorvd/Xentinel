@@ -1,28 +1,37 @@
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, Extension, Query, State};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sysinfo::{Disks, System};
 use uuid::Uuid;
+use xentinel_protocol::auth::sha256_hex;
+use xentinel_protocol::messages::DiskInfo;
 
 use crate::auth::{
     build_clear_session_cookie, build_session_cookie, dummy_password_hash, extract_client_ip,
     extract_session_token, generate_session_token, hash_password, hash_session_token, require_role,
     verify_password, AdminRole, AdminUserResponse, AuthAdmin, SESSION_TTL_SECS,
 };
-use crate::db::{self, append_audit_log, NewAuditLog};
+use crate::db::{self, append_audit_log, DeviceRow, EnrollmentTokenRow, NewAuditLog};
+use crate::ws_hub::AgentPresence;
 use crate::{ApiError, AppState};
 
 const MIN_ADMIN_PASSWORD_LEN: usize = 10;
 const DEFAULT_AUDIT_LIMIT: i64 = 200;
 const MAX_AUDIT_LIMIT: i64 = 500;
+const MAX_TOKEN_EXPIRY_HOURS: i64 = 87_600;
+const IDLE_STATUS_THRESHOLD_SECS: u64 = 300;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -73,6 +82,150 @@ pub struct VpsHealthResponse {
     pub uptime_seconds: u64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateEnrollmentTokenRequest {
+    pub label: String,
+    pub max_uses: Option<i32>,
+    pub expires_in_hours: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrollmentTokenResponse {
+    pub id: Uuid,
+    pub label: String,
+    pub token_prefix: String,
+    pub max_uses: Option<i32>,
+    pub used_count: i32,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub active: bool,
+}
+
+impl From<EnrollmentTokenRow> for EnrollmentTokenResponse {
+    fn from(row: EnrollmentTokenRow) -> Self {
+        let unexpired = row.expires_at.map(|e| e > Utc::now()).unwrap_or(true);
+        let under_cap = row.max_uses.map(|m| row.used_count < m).unwrap_or(true);
+        Self {
+            id: row.id,
+            label: row.label,
+            token_prefix: row.token_prefix,
+            max_uses: row.max_uses,
+            used_count: row.used_count,
+            expires_at: row.expires_at,
+            created_by: row.created_by,
+            created_at: row.created_at,
+            active: !row.revoked && unexpired && under_cap,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrollmentTokenCreatedResponse {
+    #[serde(flatten)]
+    pub metadata: EnrollmentTokenResponse,
+    pub token: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RevokeDeviceRequest {
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceResponse {
+    pub id: Uuid,
+    pub hostname: String,
+    pub last_user: Option<String>,
+    pub status: &'static str,
+    pub idle_minutes: Option<u64>,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub os_edition: Option<String>,
+    pub os_build: Option<String>,
+    pub agent_version: Option<String>,
+    pub bios_serial: Option<String>,
+    pub hardware_fingerprint: Option<String>,
+    pub manufacturer: Option<String>,
+    pub model: Option<String>,
+    pub cpu: Option<String>,
+    pub ram_mb: Option<u64>,
+    pub disks: Vec<DiskInfo>,
+    pub ip_address: Option<String>,
+    pub mac_address: Option<String>,
+    pub uptime_seconds: Option<u64>,
+    pub group_name: Option<String>,
+    pub revoked: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+impl DeviceResponse {
+    fn from_row(row: DeviceRow, presence: Option<&AgentPresence>) -> Self {
+        let inv = &row.inventory_json;
+        let connected = presence.is_some_and(|p| p.connected);
+        let screen_locked = presence
+            .map(|p| p.screen_locked)
+            .unwrap_or(row.screen_locked);
+        let idle_seconds = presence
+            .map(|p| p.idle_seconds)
+            .or_else(|| row.idle_seconds.and_then(|s| u64::try_from(s).ok()));
+        let status = if row.revoked || !connected {
+            "offline"
+        } else if presence.is_some_and(|p| p.live_view_active) {
+            "live_view"
+        } else if screen_locked {
+            "locked"
+        } else if idle_seconds.is_some_and(|s| s >= IDLE_STATUS_THRESHOLD_SECS) {
+            "idle"
+        } else {
+            "online"
+        };
+
+        let last_seen = presence.map(|p| p.last_seen_at).or(row.last_seen_at);
+        let agent_version = presence
+            .and_then(|p| p.agent_version.clone())
+            .or(row.agent_version);
+        let last_user = presence
+            .and_then(|p| p.active_user.clone())
+            .or(row.last_user);
+        let disks = inv
+            .get("disks")
+            .and_then(|v| serde_json::from_value::<Vec<DiskInfo>>(v.clone()).ok())
+            .unwrap_or_default();
+
+        Self {
+            id: row.id,
+            hostname: row.hostname,
+            last_user,
+            status,
+            idle_minutes: idle_seconds.map(|s| s / 60),
+            last_seen,
+            os_edition: row.os_edition,
+            os_build: row.os_build,
+            agent_version,
+            bios_serial: inv_str(inv, "bios_serial"),
+            hardware_fingerprint: Some(row.hardware_fingerprint),
+            manufacturer: inv_str(inv, "manufacturer"),
+            model: inv_str(inv, "model"),
+            cpu: inv_str(inv, "cpu"),
+            ram_mb: inv.get("ram_mb").and_then(Value::as_u64),
+            disks,
+            ip_address: inv_str(inv, "ip_address"),
+            mac_address: inv_str(inv, "mac_address"),
+            uptime_seconds: inv.get("uptime_seconds").and_then(Value::as_u64),
+            group_name: row.group_name,
+            revoked: row.revoked,
+            created_at: row.created_at,
+        }
+    }
+}
+
+fn inv_str(inv: &Value, key: &str) -> Option<String> {
+    inv.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/login", post(login_handler))
@@ -83,6 +236,20 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/users",
             get(list_users_handler).post(create_user_handler),
+        )
+        .route("/api/v1/admin/devices", get(list_devices_handler))
+        .route("/api/v1/admin/devices/{id}", get(get_device_handler))
+        .route(
+            "/api/v1/admin/devices/{id}/revoke",
+            post(revoke_device_handler),
+        )
+        .route(
+            "/api/v1/admin/enrollment-tokens",
+            get(list_enrollment_tokens_handler).post(create_enrollment_token_handler),
+        )
+        .route(
+            "/api/v1/admin/enrollment-tokens/{id}",
+            delete(delete_enrollment_token_handler),
         )
 }
 
@@ -275,7 +442,8 @@ async fn vps_health_handler(
     };
 
     let (disk_used_gb, disk_total_gb) = read_primary_disk_gb();
-    let (online_devices, total_devices) = db::device_counts(state.db.pool()).await?;
+    let (_, total_devices) = db::device_counts(state.db.pool()).await?;
+    let online_devices = state.hub.online_count();
 
     Ok(Json(VpsHealthResponse {
         status: "ok",
@@ -402,4 +570,200 @@ async fn hash_password_blocking(password: String) -> Result<String, ApiError> {
         .await
         .map_err(|_| ApiError::internal("Gagal memproses password admin."))?
         .map_err(|_| ApiError::internal("Gagal memproses password admin."))
+}
+
+async fn list_devices_handler(
+    State(state): State<AppState>,
+    _admin: AuthAdmin,
+) -> Result<Json<Vec<DeviceResponse>>, ApiError> {
+    let rows = db::list_devices(state.db.pool()).await?;
+    let presence = state.hub.all_presence();
+    let out = rows
+        .into_iter()
+        .map(|row| {
+            let p = presence.get(&row.id);
+            DeviceResponse::from_row(row, p)
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+async fn get_device_handler(
+    State(state): State<AppState>,
+    _admin: AuthAdmin,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DeviceResponse>, ApiError> {
+    let row = db::find_device(state.db.pool(), id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Perangkat tidak ditemukan."))?;
+    let p = state.hub.presence(id);
+    Ok(Json(DeviceResponse::from_row(row, p.as_ref())))
+}
+
+async fn revoke_device_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Result<Json<DeviceResponse>, ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+
+    let req: RevokeDeviceRequest = if body.is_empty() {
+        RevokeDeviceRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::bad_request("Body JSON revoke tidak valid."))?
+    };
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Update DB first, then drop live WS session (pairs with ws_hub double-check barrier).
+    let updated = db::revoke_device(state.db.pool(), id, reason)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Perangkat tidak ditemukan."))?;
+    state
+        .hub
+        .disconnect_device(id, reason.unwrap_or("device revoked by admin"));
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: Some(id),
+            action: "device_revoked",
+            target_type: Some("device"),
+            target_id: Some(&id.to_string()),
+            target_label: Some(&updated.hostname),
+            detail: reason.or(Some("revoked by admin")),
+            ip_address: Some(&client_ip),
+            details_json: json!({ "reason": reason }),
+        },
+    )
+    .await?;
+
+    Ok(Json(DeviceResponse::from_row(updated, None)))
+}
+
+async fn list_enrollment_tokens_handler(
+    State(state): State<AppState>,
+    admin: AuthAdmin,
+) -> Result<Json<Vec<EnrollmentTokenResponse>>, ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+    let rows = db::list_enrollment_tokens(state.db.pool()).await?;
+    Ok(Json(
+        rows.into_iter().map(EnrollmentTokenResponse::from).collect(),
+    ))
+}
+
+async fn create_enrollment_token_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Json(payload): Json<CreateEnrollmentTokenRequest>,
+) -> Result<(StatusCode, Json<EnrollmentTokenCreatedResponse>), ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+
+    let label = payload.label.trim();
+    if label.is_empty() || label.len() > 120 {
+        return Err(ApiError::bad_request("Label token wajib diisi (maks 120 karakter)."));
+    }
+    if let Some(max_uses) = payload.max_uses {
+        if max_uses <= 0 {
+            return Err(ApiError::bad_request("max_uses harus lebih dari 0."));
+        }
+    }
+    let expires_at = match payload.expires_in_hours {
+        Some(hours) => {
+            if !(1..=MAX_TOKEN_EXPIRY_HOURS).contains(&hours) {
+                return Err(ApiError::bad_request("expires_in_hours tidak valid."));
+            }
+            Some(Utc::now() + Duration::hours(hours))
+        }
+        None => None,
+    };
+
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let plaintext = format!("xtk_{}", URL_SAFE_NO_PAD.encode(raw));
+    let token_prefix: String = plaintext.chars().take(12).collect();
+    let token_hash = sha256_hex(plaintext.as_bytes());
+
+    let row = db::insert_enrollment_token(
+        state.db.pool(),
+        label,
+        &token_prefix,
+        &token_hash,
+        payload.max_uses,
+        expires_at,
+        admin.id,
+    )
+    .await?;
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: None,
+            action: "enrollment_token.created",
+            target_type: Some("enrollment_token"),
+            target_id: Some(&row.id.to_string()),
+            target_label: Some(&row.label),
+            detail: Some(&format!("prefix={}", row.token_prefix)),
+            ip_address: Some(&client_ip),
+            details_json: json!({
+                "token_prefix": row.token_prefix,
+                "max_uses": row.max_uses,
+                "expires_at": row.expires_at,
+            }),
+        },
+    )
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(EnrollmentTokenCreatedResponse {
+            metadata: EnrollmentTokenResponse::from(row),
+            token: plaintext,
+        }),
+    ))
+}
+
+async fn delete_enrollment_token_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+    let label = db::revoke_enrollment_token(state.db.pool(), id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Token enrollment tidak ditemukan."))?;
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: None,
+            action: "enrollment_token.revoked",
+            target_type: Some("enrollment_token"),
+            target_id: Some(&id.to_string()),
+            target_label: Some(&label),
+            detail: Some("enrollment token revoked"),
+            ip_address: Some(&client_ip),
+            details_json: json!({}),
+        },
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
 }
