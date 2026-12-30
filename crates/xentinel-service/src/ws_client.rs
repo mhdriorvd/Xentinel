@@ -35,7 +35,6 @@ const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DESKTOP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const OUTBOUND_TEXT_CAP: usize = 128;
 const OUTBOUND_BIN_CAP: usize = 8;
-const INBOUND_CTRL_CAP: usize = 64;
 const INBOUND_BIN_CAP: usize = 64;
 
 #[derive(Debug)]
@@ -191,7 +190,9 @@ pub enum WsControlEvent {
 pub struct WsMediaChannels {
     pub outbound_rx: mpsc::Receiver<AgentMessage>,
     pub outbound_binary_rx: mpsc::Receiver<Vec<u8>>,
-    pub control_tx: mpsc::Sender<WsControlEvent>,
+    /// Unbounded so critical session-termination transitions (`Disconnected`,
+    /// `StopCapture`, `Revoke`) are never silently dropped during helper stalls.
+    pub control_tx: mpsc::UnboundedSender<WsControlEvent>,
     pub inbound_binary_tx: mpsc::Sender<Vec<u8>>,
 }
 
@@ -244,7 +245,7 @@ pub async fn run_agent_runtime(
 ) -> Result<()> {
     let (outbound_tx, outbound_rx) = mpsc::channel::<AgentMessage>(OUTBOUND_TEXT_CAP);
     let (outbound_binary_tx, outbound_binary_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_BIN_CAP);
-    let (control_tx, mut control_rx) = mpsc::channel::<WsControlEvent>(INBOUND_CTRL_CAP);
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<WsControlEvent>();
     let (inbound_binary_tx, mut inbound_binary_rx) = mpsc::channel::<Vec<u8>>(INBOUND_BIN_CAP);
 
     let ws_shutdown = shutdown.clone();
@@ -575,7 +576,7 @@ pub async fn run_ws_loop(
         )
         .await;
 
-        let _ = channels.control_tx.try_send(WsControlEvent::Disconnected);
+        let _ = channels.control_tx.send(WsControlEvent::Disconnected);
 
         match session_result {
             Ok(WsSessionExit::Shutdown) => return Ok(()),
@@ -695,7 +696,7 @@ async fn connect_and_run_once(
         let _ = queue.pop_front()?;
     }
 
-    let _ = channels.control_tx.try_send(WsControlEvent::Connected);
+    let _ = channels.control_tx.send(WsControlEvent::Connected);
 
     let hb_duration = Duration::from_secs(if heartbeat_secs == 0 {
         DEFAULT_HEARTBEAT_SECS
@@ -761,12 +762,12 @@ async fn connect_and_run_once(
                             if let ServerMessage::Revoke { reason } = &srv_msg {
                                 let _ = channels
                                     .control_tx
-                                    .try_send(WsControlEvent::Message(srv_msg.clone()));
+                                    .send(WsControlEvent::Message(srv_msg.clone()));
                                 return Ok(WsSessionExit::Revoked(reason.clone()));
                             }
                             let _ = channels
                                 .control_tx
-                                .try_send(WsControlEvent::Message(srv_msg));
+                                .send(WsControlEvent::Message(srv_msg));
                         }
                     }
                     Some(Ok(WsMessage::Binary(data))) => {
@@ -864,5 +865,37 @@ mod tests {
         assert!(!should_inject_input(None, RemoteMode::LiveView));
         assert!(!should_inject_input(Some(sid), RemoteMode::LiveView));
         assert!(should_inject_input(Some(sid), RemoteMode::RemoteControl));
+    }
+
+    #[test]
+    fn control_channel_delivers_stop_capture_and_disconnect_after_burst() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<WsControlEvent>();
+        let sid = Uuid::new_v4();
+        for _ in 0..100 {
+            tx.send(WsControlEvent::Message(ServerMessage::RequestInventory))
+                .expect("burst send must not drop");
+        }
+        tx.send(WsControlEvent::Message(ServerMessage::StopCapture {
+            session_id: sid,
+        }))
+        .expect("StopCapture must not drop");
+        tx.send(WsControlEvent::Disconnected)
+            .expect("Disconnected must not drop");
+
+        let mut saw_stop = false;
+        let mut saw_disc = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                WsControlEvent::Message(ServerMessage::StopCapture { session_id })
+                    if session_id == sid =>
+                {
+                    saw_stop = true;
+                }
+                WsControlEvent::Disconnected => saw_disc = true,
+                _ => {}
+            }
+        }
+        assert!(saw_stop, "StopCapture was dropped");
+        assert!(saw_disc, "Disconnected was dropped");
     }
 }

@@ -826,3 +826,153 @@ async fn agent_disconnect_clears_session_and_writes_audit_log() {
     );
 }
 
+#[tokio::test]
+async fn capture_stopped_releases_device_slot_and_writes_audit_log() {
+    let (app, state, addr, _guard) = setup_server(None).await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+    let (device_id, sk) = enroll_mock_device(&app, &cookie, "LAPTOP-STOP-1").await;
+    let mut agent_ws = connect_agent_ws(addr, device_id, &sk).await;
+
+    let mut admin_1 = connect_admin_remote(addr, device_id, "live", &cookie)
+        .await
+        .expect("first admin connects");
+
+    let start_frame = tokio::time::timeout(Duration::from_secs(2), agent_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let session_id = match start_frame {
+        WsMessage::Text(t) => match serde_json::from_str::<ServerMessage>(&t).unwrap() {
+            ServerMessage::StartCapture { session_id, .. } => session_id,
+            other => panic!("expected StartCapture, got {other:?}"),
+        },
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    // Consume session_ready.
+    let _ = tokio::time::timeout(Duration::from_secs(2), admin_1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let stopped = serde_json::to_string(&AgentMessage::CaptureStopped {
+        session_id,
+        reason: "helper_disconnected".into(),
+    })
+    .unwrap();
+    agent_ws.send(WsMessage::Text(stopped.into())).await.unwrap();
+
+    // First admin receives capture_stopped and relay closes.
+    let ev_frame = tokio::time::timeout(Duration::from_secs(2), admin_1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match ev_frame {
+        WsMessage::Text(t) => assert!(t.contains("capture_stopped"), "got {t}"),
+        other => panic!("expected capture_stopped text, got {other:?}"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let end_detail: String = sqlx::query_scalar(
+        "SELECT detail FROM audit_logs WHERE action = 'remote_session_end' LIMIT 1",
+    )
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert!(
+        end_detail.contains("capture_stopped"),
+        "expected capture_stopped in detail, got {end_detail}"
+    );
+
+    // Slot must now be free so a second remote session succeeds immediately (not 409).
+    let mut admin_2 = connect_admin_remote(addr, device_id, "live", &cookie)
+        .await
+        .expect("second admin must succeed after CaptureStopped");
+    let _ = admin_2.close(None).await;
+}
+
+#[tokio::test]
+async fn shell_job_completion_enforces_combined_2mib_cap() {
+    use xentinel_server::db::{
+        append_shell_job_chunk, complete_shell_job, insert_shell_job, MAX_SHELL_OUTPUT_BYTES,
+    };
+
+    let (app, state, _addr, _guard) = setup_server(None).await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+    let (device_id, _sk) = enroll_mock_device(&app, &cookie, "LAPTOP-CAP-1").await;
+    let admin_id: Uuid = sqlx::query_scalar("SELECT id FROM admins LIMIT 1")
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+
+    let job = insert_shell_job(
+        state.db.pool(),
+        device_id,
+        admin_id,
+        ShellKind::PowerShell,
+        "big-output",
+        30,
+    )
+    .await
+    .unwrap();
+
+    // Stream full 2 MiB stdout chunk.
+    let big_out = "a".repeat(MAX_SHELL_OUTPUT_BYTES);
+    append_shell_job_chunk(
+        state.db.pool(),
+        device_id,
+        job.id,
+        false,
+        &big_out,
+        MAX_SHELL_OUTPUT_BYTES,
+    )
+    .await
+    .unwrap();
+
+    // Complete with empty stdout (keeps streamed 2 MiB stdout) and 2 MiB stderr.
+    let big_err = "e".repeat(MAX_SHELL_OUTPUT_BYTES);
+    complete_shell_job(
+        state.db.pool(),
+        device_id,
+        &ShellResult {
+            job_id: job.id,
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: big_err,
+            timed_out: false,
+            truncated: false,
+            completed_at: Utc::now(),
+        },
+        MAX_SHELL_OUTPUT_BYTES,
+    )
+    .await
+    .unwrap();
+
+    let (stdout, stderr, truncated): (Option<String>, Option<String>, bool) =
+        sqlx::query_as("SELECT stdout, stderr, truncated FROM shell_jobs WHERE id = $1")
+            .bind(job.id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    let combined = stdout.as_deref().map_or(0, str::len) + stderr.as_deref().map_or(0, str::len);
+    assert!(
+        combined <= MAX_SHELL_OUTPUT_BYTES,
+        "combined output {combined} exceeded cap {MAX_SHELL_OUTPUT_BYTES}"
+    );
+    assert_eq!(combined, MAX_SHELL_OUTPUT_BYTES);
+    assert!(truncated);
+}
+
+

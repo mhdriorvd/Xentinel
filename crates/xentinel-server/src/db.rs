@@ -871,30 +871,66 @@ pub async fn complete_shell_job(
         "failed"
     };
 
-    let (stdout_capped, out_clipped) = truncate_utf8_bytes(&result.stdout, max_bytes);
+    let mut tx = pool.begin().await?;
+    let current = sqlx::query_as::<_, (String, Option<String>, Option<String>, bool)>(
+        "SELECT status, stdout, stderr, truncated
+         FROM shell_jobs
+         WHERE id = $1 AND device_id = $2
+         FOR UPDATE",
+    )
+    .bind(result.job_id)
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((cur_status, existing_stdout, existing_stderr, already_truncated)) = current else {
+        return Ok(());
+    };
+    if cur_status != "pending" && cur_status != "running" {
+        return Ok(());
+    }
+
+    let raw_stdout = if result.stdout.is_empty() {
+        existing_stdout.as_deref().unwrap_or("")
+    } else {
+        result.stdout.as_str()
+    };
+    let raw_stderr = if result.stderr.is_empty() {
+        existing_stderr.as_deref().unwrap_or("")
+    } else {
+        result.stderr.as_str()
+    };
+
+    // Enforce a single combined byte cap across stdout + stderr (never 2 MiB each).
+    let (stdout_capped, out_clipped) = truncate_utf8_bytes(raw_stdout, max_bytes);
     let stderr_budget = max_bytes.saturating_sub(stdout_capped.len());
-    let (stderr_capped, err_clipped) = truncate_utf8_bytes(&result.stderr, stderr_budget);
-    let truncated = result.truncated || out_clipped || err_clipped;
+    let (stderr_capped, err_clipped) = truncate_utf8_bytes(raw_stderr, stderr_budget);
+    let truncated = already_truncated || result.truncated || out_clipped || err_clipped;
+
+    let final_stdout = (!stdout_capped.is_empty()).then_some(stdout_capped);
+    let final_stderr = (!stderr_capped.is_empty()).then_some(stderr_capped);
 
     sqlx::query(
         "UPDATE shell_jobs
          SET status = $3,
-             stdout = COALESCE(NULLIF($4, ''), stdout),
-             stderr = COALESCE(NULLIF($5, ''), stderr),
+             stdout = $4,
+             stderr = $5,
              exit_code = $6,
-             truncated = (truncated OR $7),
+             truncated = $7,
              completed_at = $8
          WHERE id = $1 AND device_id = $2 AND status IN ('pending', 'running')",
     )
     .bind(result.job_id)
     .bind(device_id)
     .bind(status)
-    .bind(stdout_capped)
-    .bind(stderr_capped)
+    .bind(final_stdout)
+    .bind(final_stderr)
     .bind(result.exit_code)
     .bind(truncated)
     .bind(result.completed_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
     Ok(())
 }

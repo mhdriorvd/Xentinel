@@ -369,8 +369,30 @@ async fn handle_admin_remote_socket(
                 let Some(ev_json) = maybe_ev else {
                     break "agent_disconnected";
                 };
+                let is_capture_stopped = serde_json::from_str::<serde_json::Value>(&ev_json)
+                    .ok()
+                    .is_some_and(|v| {
+                        v.get("type").and_then(serde_json::Value::as_str)
+                            == Some("capture_stopped")
+                            && v.get("session_id").and_then(serde_json::Value::as_str)
+                                == Some(guard.session_id.to_string().as_str())
+                    });
                 if socket.send(Message::Text(ev_json.into())).await.is_err() {
-                    break "admin_disconnected";
+                    break if is_capture_stopped {
+                        "capture_stopped"
+                    } else {
+                        "admin_disconnected"
+                    };
+                }
+                if is_capture_stopped {
+                    guard.capture_started = false;
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 1000,
+                            reason: "capture stopped".into(),
+                        })))
+                        .await;
+                    break "capture_stopped";
                 }
             }
             maybe_in = socket.next() => {

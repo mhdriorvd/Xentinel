@@ -109,18 +109,87 @@ pub fn append_bounded_utf8(
     (end, true)
 }
 
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // Safety: `from_utf8` verified `..valid_up_to` is valid UTF-8.
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to])
+                                .expect("valid UTF-8 prefix"),
+                        );
+                    }
+                    match err.error_len() {
+                        None => {
+                            // Carry incomplete trailing multi-byte sequence to the next read.
+                            self.pending.drain(..valid_up_to);
+                            break;
+                        }
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid_up_to + bad_len);
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        out
+    }
+}
+
 async fn read_pipe_to_channel<R: AsyncRead + Unpin>(
     mut reader: R,
     is_stderr: bool,
     tx: mpsc::Sender<StreamChunk>,
 ) {
     let mut buf = [0u8; READ_BUF_BYTES];
+    let mut decoder = Utf8StreamDecoder::new();
     loop {
         match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => {
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    let _ = tx.send(StreamChunk { is_stderr, chunk: tail }).await;
+                }
+                break;
+            }
             Ok(n) => {
-                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                if tx.send(StreamChunk { is_stderr, chunk }).await.is_err() {
+                let chunk = decoder.push(&buf[..n]);
+                if !chunk.is_empty() && tx.send(StreamChunk { is_stderr, chunk }).await.is_err() {
                     break;
                 }
             }
@@ -337,5 +406,31 @@ mod tests {
         assert_eq!((n2, c2), (0, true));
         assert_eq!(out, "abc");
         assert_eq!(used, 3);
+    }
+
+    #[test]
+    fn utf8_stream_decoder_handles_split_multibyte_chars_and_eof_truncation() {
+        let sample = "café 🔒 aman — selesai";
+        let mut decoder = Utf8StreamDecoder::new();
+        let mut rebuilt = String::new();
+        for b in sample.as_bytes() {
+            rebuilt.push_str(&decoder.push(std::slice::from_ref(b)));
+        }
+        rebuilt.push_str(&decoder.finish());
+        assert_eq!(rebuilt, sample);
+        assert!(!rebuilt.contains('\u{FFFD}'));
+
+        // Split 4-byte emoji mid-sequence across two chunks.
+        let emoji = "🔒".as_bytes();
+        let mut dec2 = Utf8StreamDecoder::new();
+        let p1 = dec2.push(&emoji[..2]);
+        let p2 = dec2.push(&emoji[2..]);
+        let tail = dec2.finish();
+        assert_eq!(format!("{p1}{p2}{tail}"), "🔒");
+
+        // Genuinely truncated sequence at EOF emits replacement char cleanly on finish().
+        let mut dec3 = Utf8StreamDecoder::new();
+        assert_eq!(dec3.push(&emoji[..2]), "");
+        assert_eq!(dec3.finish(), "\u{FFFD}");
     }
 }
