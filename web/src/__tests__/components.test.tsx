@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useState } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { DataState } from "../components/DataState";
+import { Modal } from "../components/Modal";
 import { AuthContext, type AuthContextValue } from "../context/AuthContext";
 
 const mockAuthValue: AuthContextValue = {
@@ -92,7 +94,7 @@ describe("AppShell navigation and accessibility", () => {
     });
   });
 
-  it("toggles sidebar collapse with aria-expanded and keeps active marker and aria-label", async () => {
+  it("toggles sidebar collapse with aria-expanded, retains focus, and keeps active marker", async () => {
     const user = userEvent.setup();
     renderShell("/devices");
 
@@ -105,13 +107,19 @@ describe("AppShell navigation and accessibility", () => {
       name: /Perluas navigasi/i,
     });
     expect(expandToggle).toHaveAttribute("aria-expanded", "false");
+    expect(expandToggle).toHaveFocus();
 
     const devicesLink = screen.getByRole("link", { name: "Devices" });
     expect(devicesLink).toHaveAttribute("aria-current", "page");
     expect(devicesLink).toHaveAttribute("data-active", "true");
+
+    await user.click(expandToggle);
+    expect(
+      screen.getByRole("button", { name: /Ciutkan navigasi/i })
+    ).toHaveFocus();
   });
 
-  it("opens mobile drawer, closes on Escape, and returns focus to the trigger", async () => {
+  it("opens mobile drawer, traps Tab focus inside, closes on Escape, and returns focus", async () => {
     const user = userEvent.setup();
     renderShell("/");
 
@@ -123,6 +131,19 @@ describe("AppShell navigation and accessibility", () => {
     });
     expect(dialog).toBeInTheDocument();
 
+    const closeBtn = screen.getByRole("button", {
+      name: /Tutup menu navigasi/i,
+    });
+    await waitFor(() => {
+      expect(closeBtn).toHaveFocus();
+    });
+
+    await user.keyboard("{Shift>}{Tab}{/Shift}");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    await user.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
     await user.keyboard("{Escape}");
 
     await waitFor(() => {
@@ -131,6 +152,67 @@ describe("AppShell navigation and accessibility", () => {
       ).not.toBeInTheDocument();
     });
     expect(openBtn).toHaveFocus();
+  });
+});
+
+describe("Modal focus management", () => {
+  function ModalHarness() {
+    const [open, setOpen] = useState(false);
+    const [value, setValue] = useState("");
+    return (
+      <div>
+        <button type="button" onClick={() => setOpen(true)}>
+          Buka Modal
+        </button>
+        <Modal
+          open={open}
+          title="Form Token"
+          onClose={() => setOpen(false)}
+        >
+          <label htmlFor="modal-token-input">Label</label>
+          <input
+            id="modal-token-input"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+          />
+          <button type="button" onClick={() => setOpen(false)}>
+            Simpan
+          </button>
+        </Modal>
+      </div>
+    );
+  }
+
+  it("preserves input focus across keystrokes when parent passes inline onClose", async () => {
+    const user = userEvent.setup();
+    render(<ModalHarness />);
+
+    await user.click(screen.getByRole("button", { name: "Buka Modal" }));
+    const input = screen.getByLabelText("Label");
+    await user.click(input);
+    await user.type(input, "Batch-Q1");
+
+    expect(input).toHaveValue("Batch-Q1");
+    expect(input).toHaveFocus();
+  });
+
+  it("traps Tab and Shift+Tab inside dialog boundaries", async () => {
+    const user = userEvent.setup();
+    render(<ModalHarness />);
+
+    await user.click(screen.getByRole("button", { name: "Buka Modal" }));
+    const closeBtn = screen.getByRole("button", { name: "Tutup dialog" });
+    const saveBtn = screen.getByRole("button", { name: "Simpan" });
+
+    await waitFor(() => {
+      expect(closeBtn).toHaveFocus();
+    });
+
+    await user.keyboard("{Shift>}{Tab}{/Shift}");
+    expect(saveBtn).toHaveFocus();
+
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
   });
 });
 

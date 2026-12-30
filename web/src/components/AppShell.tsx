@@ -27,6 +27,7 @@ import {
 } from "@phosphor-icons/react";
 import { api, type VpsHealth } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { trapTabFocus } from "../lib/focusTrap";
 
 interface NavItem {
   label: string;
@@ -116,6 +117,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const mobileTriggerRef = useRef<HTMLButtonElement | null>(null);
   const mobileCloseRef = useRef<HTMLButtonElement | null>(null);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
 
   const loadHealth = useCallback(async () => {
     setHealthState("loading");
@@ -149,7 +151,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         event.preventDefault();
         setMobileOpen(false);
         mobileTriggerRef.current?.focus();
+        return;
       }
+      trapTabFocus(event, mobileDrawerRef.current);
     }
 
     window.addEventListener("keydown", handleKeyDown);
@@ -179,16 +183,20 @@ export function AppShell({ children }: { children: ReactNode }) {
       }}
     >
       <div
-        className="flex items-center justify-between gap-2 px-3 shrink-0"
+        className={`flex shrink-0 ${
+          isCollapsedView
+            ? "flex-col items-center gap-2 py-2 px-1"
+            : "items-center justify-between gap-2 px-3"
+        }`}
         style={{
-          height: "var(--header-height)",
+          minHeight: "var(--header-height)",
           borderBottom: "1px solid var(--color-navy-border)",
         }}
       >
         <Link
           to="/"
           className={`flex items-center gap-2.5 no-underline ${
-            isCollapsedView ? "mx-auto" : "min-w-0"
+            isCollapsedView ? "justify-center" : "min-w-0"
           }`}
           aria-label="Xentinel Dashboard"
         >
@@ -224,48 +232,28 @@ export function AppShell({ children }: { children: ReactNode }) {
             <X size={20} weight="regular" aria-hidden="true" />
           </button>
         ) : (
-          !isCollapsedView && (
-            <button
-              type="button"
-              className="flex items-center justify-center rounded-md border-0 bg-transparent shrink-0"
-              style={{
-                width: 32,
-                height: 32,
-                color: "var(--color-navy-muted)",
-              }}
-              aria-expanded={!collapsed}
-              aria-label="Ciutkan navigasi"
-              title="Ciutkan navigasi"
-              onClick={() => setCollapsed(true)}
-            >
-              <CaretDoubleLeft size={16} weight="regular" aria-hidden="true" />
-            </button>
-          )
-        )}
-      </div>
-
-      {!isMobile && isCollapsedView && (
-        <div
-          className="flex justify-center py-2"
-          style={{ borderBottom: "1px solid var(--color-navy-border)" }}
-        >
           <button
+            key="desktop-sidebar-toggle"
             type="button"
-            className="flex items-center justify-center rounded-md border-0 bg-transparent"
+            className="flex items-center justify-center rounded-md border-0 bg-transparent shrink-0"
             style={{
-              width: 36,
-              height: 36,
+              width: isCollapsedView ? 36 : 32,
+              height: isCollapsedView ? 36 : 32,
               color: "var(--color-navy-muted)",
             }}
             aria-expanded={!collapsed}
-            aria-label="Perluas navigasi"
-            title="Perluas navigasi"
-            onClick={() => setCollapsed(false)}
+            aria-label={collapsed ? "Perluas navigasi" : "Ciutkan navigasi"}
+            title={collapsed ? "Perluas navigasi" : "Ciutkan navigasi"}
+            onClick={() => setCollapsed((prev) => !prev)}
           >
-            <CaretDoubleRight size={16} weight="regular" aria-hidden="true" />
+            {collapsed ? (
+              <CaretDoubleRight size={16} weight="regular" aria-hidden="true" />
+            ) : (
+              <CaretDoubleLeft size={16} weight="regular" aria-hidden="true" />
+            )}
           </button>
-        </div>
-      )}
+        )}
+      </div>
 
       <nav
         aria-label="Navigasi utama"
@@ -496,6 +484,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           }}
         >
           <div
+            ref={mobileDrawerRef}
             role="dialog"
             aria-modal="true"
             aria-label="Menu navigasi Xentinel"

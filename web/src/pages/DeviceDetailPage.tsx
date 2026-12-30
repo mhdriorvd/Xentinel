@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -36,6 +36,10 @@ export function DeviceDetailPage() {
   const [jobs, setJobs] = useState<ShellJob[]>([]);
   const [jobsState, setJobsState] = useState<"loading" | "ready" | "error">("loading");
   const [jobsError, setJobsError] = useState<string | null>(null);
+  const [jobsPollError, setJobsPollError] = useState<string | null>(null);
+
+  const deviceReqRef = useRef(0);
+  const jobsReqRef = useRef(0);
 
   const [shellType, setShellType] = useState<"powershell" | "cmd">("powershell");
   const [command, setCommand] = useState("");
@@ -50,13 +54,16 @@ export function DeviceDetailPage() {
 
   const loadDevice = useCallback(async () => {
     if (!id) return;
+    const reqId = ++deviceReqRef.current;
     setDeviceState("loading");
     setDeviceError(null);
     try {
       const data = await api.getDevice(id);
+      if (reqId !== deviceReqRef.current) return;
       setDevice(data);
       setDeviceState("ready");
     } catch (err) {
+      if (reqId !== deviceReqRef.current) return;
       setDeviceError(
         err instanceof Error ? err.message : "Gagal memuat detail perangkat."
       );
@@ -67,13 +74,28 @@ export function DeviceDetailPage() {
   const loadJobs = useCallback(
     async (silent = false) => {
       if (!id) return;
-      if (!silent) setJobsState("loading");
-      setJobsError(null);
+      const reqId = ++jobsReqRef.current;
+      if (!silent) {
+        setJobsState("loading");
+        setJobsError(null);
+        setJobsPollError(null);
+      }
       try {
         const data = await api.listDeviceShellJobs(id);
+        if (reqId !== jobsReqRef.current) return;
         setJobs(Array.isArray(data) ? data : []);
         setJobsState("ready");
+        setJobsPollError(null);
       } catch (err) {
+        if (reqId !== jobsReqRef.current) return;
+        if (silent) {
+          setJobsPollError(
+            err instanceof Error
+              ? `Gagal memperbarui riwayat shell sementara: ${err.message} Menampilkan hasil terakhir.`
+              : "Gagal memperbarui riwayat shell sementara. Menampilkan hasil terakhir."
+          );
+          return;
+        }
         setJobsError(
           err instanceof Error
             ? err.message
@@ -86,9 +108,23 @@ export function DeviceDetailPage() {
   );
 
   useEffect(() => {
+    deviceReqRef.current += 1;
+    jobsReqRef.current += 1;
+    setDevice(null);
+    setDeviceState("loading");
+    setDeviceError(null);
+    setJobs([]);
+    setJobsState("loading");
+    setJobsError(null);
+    setJobsPollError(null);
+    setCommand("");
+    setShellError(null);
+    setRevokeOpen(false);
+    setRevokeReason("");
+    setRevokeError(null);
     void loadDevice();
     void loadJobs();
-  }, [loadDevice, loadJobs]);
+  }, [id, loadDevice, loadJobs]);
 
   const hasActiveJob = jobs.some(
     (j) => j.status === "pending" || j.status === "running"
@@ -534,6 +570,18 @@ export function DeviceDetailPage() {
 
           {jobsState === "ready" && jobs.length > 0 && (
             <div className="flex flex-col">
+              {jobsPollError && (
+                <div
+                  role="status"
+                  className="mx-5 mt-4 p-3 rounded-md fs-2"
+                  style={{
+                    backgroundColor: "var(--color-warning-bg)",
+                    color: "var(--color-warning-text)",
+                  }}
+                >
+                  {jobsPollError}
+                </div>
+              )}
               {jobs.map((job) => (
                 <article
                   key={job.id}

@@ -121,4 +121,15 @@ describe("Cobalt Command design tokens and static anti-slop rules", () => {
 
     expect(violations).toEqual([]);
   });
+
+  it("wraps custom component classes inside @layer components in index.css", () => {
+    const css = fs.readFileSync(path.join(SRC_ROOT, "index.css"), "utf8");
+    const layerIdx = css.indexOf("@layer components");
+    expect(layerIdx).toBeGreaterThan(-1);
+
+    const inputIdx = css.indexOf(".input-field {");
+    const navIdx = css.indexOf(".sidebar-nav-item {");
+    expect(inputIdx).toBeGreaterThan(layerIdx);
+    expect(navIdx).toBeGreaterThan(layerIdx);
+  });
 });

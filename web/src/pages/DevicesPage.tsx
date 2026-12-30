@@ -134,17 +134,24 @@ export function DevicesPage() {
       return;
     }
 
-    const parsedMax = Number.parseInt(tokenMaxUses, 10);
-    const parsedHours = Number.parseInt(tokenExpiryHours, 10);
+    const maxUsesRaw = tokenMaxUses.trim();
+    const expiryRaw = tokenExpiryHours.trim();
+    const maxUsesValid = /^\d+$/.test(maxUsesRaw) && Number(maxUsesRaw) >= 1;
+    const expiryValid = /^\d+$/.test(expiryRaw) && Number(expiryRaw) >= 1;
+    if (!maxUsesValid || !expiryValid) {
+      setTokenError(
+        "Masukkan angka bulat positif minimal 1 untuk batas pakai dan masa berlaku (jam)."
+      );
+      return;
+    }
 
     setTokenSubmitting(true);
     setTokenError(null);
     try {
       const created = await api.createEnrollmentToken({
         label,
-        max_uses: Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : null,
-        expires_in_hours:
-          Number.isFinite(parsedHours) && parsedHours > 0 ? parsedHours : null,
+        max_uses: Number(maxUsesRaw),
+        expires_in_hours: Number(expiryRaw),
       });
       setCreatedToken(created);
       setTokenLabel("");
@@ -324,13 +331,20 @@ export function DevicesPage() {
                         style={{ cursor: "pointer" }}
                       >
                         <td>
-                          <div className="flex flex-col">
-                            <span
-                              className="font-mono-tabular font-semibold"
+                          <div className="flex flex-col items-start">
+                            <button
+                              type="button"
+                              aria-pressed={isSelected}
+                              aria-label={`Pilih ${device.hostname} untuk inspeksi`}
+                              className="font-mono-tabular font-semibold bg-transparent border-0 p-0 text-left rounded-sm"
                               style={{ color: "var(--color-foreground)" }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedId(device.id);
+                              }}
                             >
                               {device.hostname}
-                            </span>
+                            </button>
                             <span
                               className="fs-1"
                               style={{ color: "var(--color-muted-foreground)" }}
@@ -623,6 +637,8 @@ export function DevicesPage() {
                   id="enroll-max-uses"
                   type="number"
                   min={1}
+                  step={1}
+                  required
                   className="input-field font-mono-tabular"
                   value={tokenMaxUses}
                   onChange={(e) => setTokenMaxUses(e.target.value)}
@@ -641,6 +657,8 @@ export function DevicesPage() {
                   id="enroll-expiry"
                   type="number"
                   min={1}
+                  step={1}
+                  required
                   className="input-field font-mono-tabular"
                   value={tokenExpiryHours}
                   onChange={(e) => setTokenExpiryHours(e.target.value)}

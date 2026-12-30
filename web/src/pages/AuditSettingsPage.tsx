@@ -310,17 +310,24 @@ export function SettingsPage() {
       return;
     }
 
-    const parsedMax = Number.parseInt(tokenMaxUses, 10);
-    const parsedHours = Number.parseInt(tokenExpiryHours, 10);
+    const maxUsesRaw = tokenMaxUses.trim();
+    const expiryRaw = tokenExpiryHours.trim();
+    const maxUsesValid = /^\d+$/.test(maxUsesRaw) && Number(maxUsesRaw) >= 1;
+    const expiryValid = /^\d+$/.test(expiryRaw) && Number(expiryRaw) >= 1;
+    if (!maxUsesValid || !expiryValid) {
+      setTokenFormError(
+        "Masukkan angka bulat positif minimal 1 untuk batas pakai dan masa berlaku (jam)."
+      );
+      return;
+    }
 
     setTokenSubmitting(true);
     setTokenFormError(null);
     try {
       const created = await api.createEnrollmentToken({
         label,
-        max_uses: Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : null,
-        expires_in_hours:
-          Number.isFinite(parsedHours) && parsedHours > 0 ? parsedHours : null,
+        max_uses: Number(maxUsesRaw),
+        expires_in_hours: Number(expiryRaw),
       });
       setCreatedToken(created);
       setTokenLabel("");
@@ -727,6 +734,8 @@ export function SettingsPage() {
                   id="settings-tok-max"
                   type="number"
                   min={1}
+                  step={1}
+                  required
                   className="input-field font-mono-tabular"
                   value={tokenMaxUses}
                   onChange={(e) => setTokenMaxUses(e.target.value)}
@@ -741,6 +750,8 @@ export function SettingsPage() {
                   id="settings-tok-exp"
                   type="number"
                   min={1}
+                  step={1}
+                  required
                   className="input-field font-mono-tabular"
                   value={tokenExpiryHours}
                   onChange={(e) => setTokenExpiryHours(e.target.value)}
