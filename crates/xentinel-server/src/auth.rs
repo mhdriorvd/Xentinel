@@ -228,12 +228,25 @@ pub fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Strin
     };
 
     if trust_forwarded {
-        if let Some(raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = raw.split(',').next().map(str::trim) {
-                if !first.is_empty() {
-                    return first.to_string();
+        let mut rightmost_valid: Option<IpAddr> = None;
+        for value in headers.get_all("x-forwarded-for").iter().rev() {
+            let Ok(raw) = value.to_str() else {
+                continue;
+            };
+            for hop in raw.split(',').rev() {
+                let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                    continue;
+                };
+                if rightmost_valid.is_none() {
+                    rightmost_valid = Some(ip);
+                }
+                if !is_local_or_private(ip) {
+                    return ip.to_string();
                 }
             }
+        }
+        if let Some(ip) = rightmost_valid {
+            return ip.to_string();
         }
     }
 
@@ -244,15 +257,42 @@ pub fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Strin
 fn is_local_or_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
+}
+
+#[derive(Default)]
+struct IpAttemptState {
+    failures: VecDeque<Instant>,
+    in_flight: usize,
 }
 
 #[derive(Clone)]
 pub struct LoginRateLimiter {
-    inner: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    inner: Arc<Mutex<HashMap<String, IpAttemptState>>>,
     max_attempts: usize,
     window: Duration,
+}
+
+pub struct LoginAttemptGuard {
+    limiter: LoginRateLimiter,
+    ip: String,
+    finished: bool,
+}
+
+impl LoginAttemptGuard {
+    pub fn complete(mut self, succeeded: bool) {
+        self.finished = true;
+        self.limiter.finish_attempt(&self.ip, succeeded);
+    }
+}
+
+impl Drop for LoginAttemptGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.limiter.release_in_flight(&self.ip);
+        }
+    }
 }
 
 impl Default for LoginRateLimiter {
@@ -270,48 +310,74 @@ impl LoginRateLimiter {
         }
     }
 
-    pub fn is_allowed(&self, ip: &str) -> bool {
-        let now = Instant::now();
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entries) = guard.get_mut(ip) else {
-            return true;
-        };
-        prune_deque(entries, now, self.window);
-        if entries.is_empty() {
-            guard.remove(ip);
-            return true;
-        }
-        entries.len() < self.max_attempts
-    }
-
-    pub fn record_failure(&self, ip: &str) {
+    /// Atomically reserves an attempt slot if `failures + in_flight < max_attempts`.
+    pub fn try_acquire_attempt(&self, ip: &str) -> Option<LoginAttemptGuard> {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         if guard.len() >= MAX_TRACKED_IPS && !guard.contains_key(ip) {
-            guard.retain(|_, entries| {
-                prune_deque(entries, now, self.window);
-                !entries.is_empty()
+            guard.retain(|_, state| {
+                prune_deque(&mut state.failures, now, self.window);
+                !state.failures.is_empty() || state.in_flight > 0
             });
             if guard.len() >= MAX_TRACKED_IPS {
-                if let Some(oldest_key) = guard
+                let oldest_idle_key = guard
                     .iter()
-                    .min_by_key(|(_, entries)| entries.front().copied().unwrap_or(now))
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
+                    .filter(|(_, state)| state.in_flight == 0)
+                    .min_by_key(|(_, state)| state.failures.front().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone());
+                let key = oldest_idle_key?;
+                guard.remove(&key);
             }
         }
 
-        let entries = guard.entry(ip.to_string()).or_default();
-        prune_deque(entries, now, self.window);
-        entries.push_back(now);
+        let state = guard.entry(ip.to_string()).or_default();
+        prune_deque(&mut state.failures, now, self.window);
+        if state.failures.len() + state.in_flight >= self.max_attempts {
+            return None;
+        }
+        state.in_flight += 1;
+        drop(guard);
+
+        Some(LoginAttemptGuard {
+            limiter: self.clone(),
+            ip: ip.to_string(),
+            finished: false,
+        })
     }
 
-    pub fn reset(&self, ip: &str) {
+    fn finish_attempt(&self, ip: &str, succeeded: bool) {
+        let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(ip);
+        let Some(state) = guard.get_mut(ip) else {
+            return;
+        };
+        state.in_flight = state.in_flight.saturating_sub(1);
+        prune_deque(&mut state.failures, now, self.window);
+
+        if succeeded {
+            state.failures.clear();
+        } else {
+            state.failures.push_back(now);
+        }
+
+        if state.failures.is_empty() && state.in_flight == 0 {
+            guard.remove(ip);
+        }
+    }
+
+    fn release_in_flight(&self, ip: &str) {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.get_mut(ip) else {
+            return;
+        };
+        state.in_flight = state.in_flight.saturating_sub(1);
+        prune_deque(&mut state.failures, now, self.window);
+
+        if state.failures.is_empty() && state.in_flight == 0 {
+            guard.remove(ip);
+        }
     }
 }
 
@@ -322,5 +388,47 @@ fn prune_deque(entries: &mut VecDeque<Instant>, now: Instant, window: Duration) 
         } else {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with_xff(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn extract_client_ip_ignores_spoofed_leftmost_hop_from_private_proxy() {
+        let proxy: SocketAddr = "172.18.0.2:41234".parse().unwrap();
+        let headers = headers_with_xff("1.2.3.4, 203.0.113.9");
+        assert_eq!(extract_client_ip(&headers, Some(proxy)), "203.0.113.9");
+
+        let headers_with_internal = headers_with_xff("1.2.3.4, 203.0.113.9, 10.0.0.5");
+        assert_eq!(
+            extract_client_ip(&headers_with_internal, Some(proxy)),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn extract_client_ip_falls_back_on_garbage_xff_header() {
+        let proxy: SocketAddr = "172.18.0.2:41234".parse().unwrap();
+        let headers = headers_with_xff("not-an-ip");
+        assert_eq!(extract_client_ip(&headers, Some(proxy)), "172.18.0.2");
+    }
+
+    #[test]
+    fn extract_client_ip_ignores_xff_from_untrusted_direct_peer() {
+        let public_peer: SocketAddr = "198.51.100.42:54321".parse().unwrap();
+        let headers = headers_with_xff("203.0.113.9");
+        assert_eq!(
+            extract_client_ip(&headers, Some(public_peer)),
+            "198.51.100.42"
+        );
     }
 }

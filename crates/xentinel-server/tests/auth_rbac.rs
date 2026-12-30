@@ -14,7 +14,10 @@ fn test_database_url() -> String {
         .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:5432/xentinel_test".into())
 }
 
-async fn setup_app() -> (axum::Router, Db) {
+static TEST_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn setup_app() -> (axum::Router, Db, tokio::sync::MutexGuard<'static, ()>) {
+    let guard = TEST_DB_LOCK.lock().await;
     let db = Db::connect(&test_database_url())
         .await
         .expect("connect to local PostgreSQL test database");
@@ -29,7 +32,7 @@ async fn setup_app() -> (axum::Router, Db) {
 
     let state = AppState::new(db.clone(), false);
     let app = build_app(state);
-    (app, db)
+    (app, db, guard)
 }
 
 async fn body_json(response: axum::response::Response) -> Value {
@@ -93,7 +96,7 @@ fn argon2id_password_hash_and_verify() {
 
 #[tokio::test]
 async fn auth_rbac_rate_limit_audit_logs_and_vps_health() {
-    let (app, db) = setup_app().await;
+    let (app, db, _db_guard) = setup_app().await;
 
     // 1. Seed initial SuperAdmin when admins table is empty.
     let bootstrapped = db
@@ -397,4 +400,41 @@ async fn auth_rbac_rate_limit_audit_logs_and_vps_health() {
         .await
         .unwrap();
     assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn concurrent_login_burst_cannot_exceed_rate_limit() {
+    let (app, db, _db_guard) = setup_app().await;
+    db.bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root Admin")
+        .await
+        .expect("bootstrap super admin");
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            login(&app, "root@xentinel.local", "wrong-password", "198.51.100.7")
+                .await
+                .status()
+        }));
+    }
+
+    let mut unauthorized = 0usize;
+    let mut too_many = 0usize;
+    for handle in handles {
+        match handle.await.expect("join login task") {
+            StatusCode::UNAUTHORIZED => unauthorized += 1,
+            StatusCode::TOO_MANY_REQUESTS => too_many += 1,
+            other => panic!("unexpected status during burst: {other}"),
+        }
+    }
+
+    assert!(
+        unauthorized <= 5,
+        "at most 5 concurrent failures allowed, got {unauthorized}"
+    );
+    assert!(
+        too_many >= 3,
+        "at least 3 concurrent requests must be rate-limited, got {too_many}"
+    );
 }

@@ -101,28 +101,36 @@ async fn login_with_ip(
     client_ip: String,
     payload: LoginRequest,
 ) -> Result<Response, ApiError> {
-    if !state.login_limiter.is_allowed(&client_ip) {
+    let Some(attempt_guard) = state.login_limiter.try_acquire_attempt(&client_ip) else {
         return Err(ApiError::too_many_requests(
             "Terlalu banyak percobaan login. Tunggu beberapa saat lalu coba lagi.",
         ));
-    }
+    };
 
     let email = payload.email.trim().to_ascii_lowercase();
     let admin_opt = db::find_admin_by_email(state.db.pool(), &email).await?;
 
     let valid_admin = match admin_opt {
-        Some(row) if row.active && verify_password(&payload.password, &row.password_hash) => {
-            Some(row)
+        Some(row) if row.active => {
+            let password = payload.password;
+            let hash = row.password_hash.clone();
+            if verify_password_blocking(password, hash).await? {
+                Some(row)
+            } else {
+                None
+            }
         }
         Some(_) => None,
         None => {
-            let _ = verify_password(&payload.password, dummy_password_hash());
+            let password = payload.password;
+            let dummy = dummy_password_hash().to_string();
+            let _ = verify_password_blocking(password, dummy).await?;
             None
         }
     };
 
     let Some(mut admin_row) = valid_admin else {
-        state.login_limiter.record_failure(&client_ip);
+        attempt_guard.complete(false);
         let _ = append_audit_log(
             state.db.pool(),
             NewAuditLog {
@@ -141,7 +149,7 @@ async fn login_with_ip(
         return Err(ApiError::unauthorized("Email atau password tidak valid."));
     };
 
-    state.login_limiter.reset(&client_ip);
+    attempt_guard.complete(true);
 
     let last_login = db::mark_admin_login(state.db.pool(), admin_row.id).await?;
     admin_row.last_login_at = Some(last_login);
@@ -342,8 +350,7 @@ async fn create_user_handler(
         ));
     }
 
-    let password_hash = hash_password(&payload.password)
-        .map_err(|_| ApiError::internal("Gagal memproses password admin."))?;
+    let password_hash = hash_password_blocking(payload.password).await?;
 
     let inserted = match db::insert_admin(
         state.db.pool(),
@@ -382,4 +389,17 @@ async fn create_user_handler(
     .await?;
 
     Ok((StatusCode::CREATED, Json(AdminUserResponse::try_from(inserted)?)))
+}
+
+async fn verify_password_blocking(password: String, phc_hash: String) -> Result<bool, ApiError> {
+    tokio::task::spawn_blocking(move || verify_password(&password, &phc_hash))
+        .await
+        .map_err(|_| ApiError::internal("Gagal memverifikasi password admin."))
+}
+
+async fn hash_password_blocking(password: String) -> Result<String, ApiError> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| ApiError::internal("Gagal memproses password admin."))?
+        .map_err(|_| ApiError::internal("Gagal memproses password admin."))
 }
