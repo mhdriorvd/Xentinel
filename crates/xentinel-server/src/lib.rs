@@ -5,6 +5,7 @@ pub mod routes_admin;
 pub mod routes_agent;
 pub mod ws_hub;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,24 @@ use crate::auth::LoginRateLimiter;
 use crate::db::Db;
 use crate::ws_hub::AgentHub;
 
+pub const MAX_RELEASE_VERSION_LEN: usize = 64;
+
+pub fn validate_release_version(version: &str) -> Result<(), &'static str> {
+    if version.is_empty() || version.len() > MAX_RELEASE_VERSION_LEN {
+        return Err("Versi rilis harus 1 sampai 64 karakter.");
+    }
+    if version.starts_with('.') || version.starts_with('-') || version.contains("..") {
+        return Err("Format versi rilis tidak valid.");
+    }
+    if !version
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("Versi rilis hanya boleh memuat huruf, angka, '.', '_', atau '-'.");
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
@@ -26,6 +45,7 @@ pub struct AppState {
     pub system_metrics: Arc<Mutex<System>>,
     pub hub: AgentHub,
     pub remote_idle_timeout: Duration,
+    pub releases_dir: PathBuf,
 }
 
 impl AppState {
@@ -33,6 +53,9 @@ impl AppState {
         let mut system = System::new();
         system.refresh_memory();
         system.refresh_cpu_usage();
+        let releases_dir = std::env::var_os("XENTINEL_RELEASES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./releases"));
         Self {
             db,
             cookie_secure,
@@ -40,11 +63,17 @@ impl AppState {
             system_metrics: Arc::new(Mutex::new(system)),
             hub: AgentHub::new(),
             remote_idle_timeout: remote_relay::DEFAULT_IDLE_TIMEOUT,
+            releases_dir,
         }
     }
 
     pub fn with_remote_idle_timeout(mut self, timeout: Duration) -> Self {
         self.remote_idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_releases_dir(mut self, dir: PathBuf) -> Self {
+        self.releases_dir = dir;
         self
     }
 }

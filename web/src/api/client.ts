@@ -129,6 +129,53 @@ export interface AuditLog {
   ip_address?: string | null;
 }
 
+export type ReleaseUpdateState =
+  | "pending"
+  | "downloading"
+  | "updated"
+  | "rolled_back";
+
+export interface ReleaseRolloutCounts {
+  pending: number;
+  downloading: number;
+  updated: number;
+  rolled_back: number;
+  total: number;
+}
+
+export interface DeviceUpdateStatusEntry {
+  device_id: string;
+  hostname: string;
+  group_name?: string | null;
+  state: ReleaseUpdateState;
+  detail?: string | null;
+  updated_at: string;
+}
+
+export interface AgentRelease {
+  version: string;
+  sha256: string;
+  size_bytes: number;
+  signature_b64: string;
+  channel: "canary" | "stable";
+  created_by?: string | null;
+  created_at: string;
+  counts: ReleaseRolloutCounts;
+  devices: DeviceUpdateStatusEntry[];
+}
+
+export interface UploadReleaseRequest {
+  version: string;
+  sha256: string;
+  signature_b64: string;
+  binary_b64: string;
+  notes?: string;
+}
+
+export interface RolloutReleaseRequest {
+  target: "canary" | "all";
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -271,5 +318,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  },
+  listReleases() {
+    return request<AgentRelease[]>("/api/v1/admin/releases");
+  },
+  uploadRelease(payload: UploadReleaseRequest) {
+    return request<AgentRelease>("/api/v1/admin/releases", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  rolloutRelease(version: string, payload: RolloutReleaseRequest) {
+    return request<AgentRelease>(
+      `/api/v1/admin/releases/${encodeURIComponent(version)}/rollout`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
   },
 };

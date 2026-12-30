@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
+use std::path::Path;
 
-use axum::extract::{ConnectInfo, Extension, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use xentinel_protocol::auth::sha256_hex;
 use xentinel_protocol::messages::{EnrollRequest, EnrollResponse};
@@ -10,14 +12,62 @@ use xentinel_protocol::messages::{EnrollRequest, EnrollResponse};
 use crate::auth::extract_client_ip;
 use crate::db::{self, EnrollParams, EnrollTxError};
 use crate::ws_hub::{parse_verifying_key_b64, HEARTBEAT_INTERVAL_SECS};
-use crate::{ApiError, AppState};
+use crate::{validate_release_version, ApiError, AppState};
 
 const MAX_FINGERPRINT_LEN: usize = 256;
 const MAX_HOSTNAME_LEN: usize = 255;
 const MAX_VERSION_LEN: usize = 64;
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/api/v1/agent/enroll", post(enroll_handler))
+    Router::new()
+        .route("/api/v1/agent/enroll", post(enroll_handler))
+        .route(
+            "/api/v1/agent/releases/{version}/binary",
+            get(download_release_binary_handler),
+        )
+}
+
+async fn download_release_binary_handler(
+    State(state): State<AppState>,
+    AxumPath(version): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    validate_release_version(&version).map_err(ApiError::bad_request)?;
+
+    let release = db::find_agent_release(state.db.pool(), &version)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Rilis agen tidak ditemukan."))?;
+
+    let expected_name = format!("{version}.bin");
+    let canonical_root = std::fs::canonicalize(&state.releases_dir)
+        .map_err(|_| ApiError::not_found("File biner rilis tidak tersedia di server."))?;
+    let candidate = Path::new(&release.file_path);
+    let resolved = if candidate.is_file() {
+        candidate.to_path_buf()
+    } else {
+        state.releases_dir.join(&expected_name)
+    };
+    let canonical_file = std::fs::canonicalize(&resolved)
+        .map_err(|_| ApiError::not_found("File biner rilis tidak ditemukan di penyimpanan."))?;
+    if !canonical_file.starts_with(&canonical_root)
+        || canonical_file.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str())
+    {
+        return Err(ApiError::bad_request("Path file rilis tidak valid."));
+    }
+
+    let bytes = tokio::fs::read(&canonical_file)
+        .await
+        .map_err(|_| ApiError::not_found("Gagal membaca file biner rilis."))?;
+
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(sha_val) = HeaderValue::from_str(&release.sha256) {
+        headers.insert("x-xentinel-sha256", sha_val);
+    }
+    Ok(resp)
 }
 
 async fn enroll_handler(

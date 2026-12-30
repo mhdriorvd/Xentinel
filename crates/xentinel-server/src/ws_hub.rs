@@ -178,6 +178,16 @@ impl AgentHub {
         true
     }
 
+    fn set_agent_version(&self, device_id: Uuid, conn_id: Uuid, version: String) {
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = map.get_mut(&device_id) {
+            if conn.conn_id == conn_id {
+                conn.agent_version = Some(version);
+                conn.last_seen_at = Utc::now();
+            }
+        }
+    }
+
     pub fn is_online(&self, device_id: Uuid) -> bool {
         self.inner
             .read()
@@ -694,6 +704,73 @@ async fn handle_agent_socket(
                         state
                             .hub
                             .forward_remote_event(device_id, conn_id, None, payload);
+                    }
+                    AgentMessage::UpdateStatus(status) => {
+                        if !state.hub.touch_seen(device_id, conn_id) {
+                            break;
+                        }
+                        if crate::validate_release_version(&status.version).is_ok() {
+                            let recorded = db::record_device_update_status(
+                                state.db.pool(),
+                                device_id,
+                                &status.version,
+                                status.state,
+                                status.detail.as_deref(),
+                                status.timestamp,
+                            )
+                            .await
+                            .unwrap_or(false);
+                            if recorded {
+                                if status.state == xentinel_protocol::messages::UpdateState::Updated
+                                {
+                                    state.hub.set_agent_version(
+                                        device_id,
+                                        conn_id,
+                                        status.version.clone(),
+                                    );
+                                    let _ = db::append_audit_log(
+                                        state.db.pool(),
+                                        db::NewAuditLog {
+                                            admin_id: None,
+                                            device_id: Some(device_id),
+                                            action: "device_update_updated",
+                                            target_type: Some("agent_release"),
+                                            target_id: Some(&status.version),
+                                            target_label: Some(&status.version),
+                                            detail: status.detail.as_deref(),
+                                            ip_address: None,
+                                            details_json: serde_json::json!({
+                                                "version": status.version,
+                                                "state": "updated",
+                                            }),
+                                        },
+                                    )
+                                    .await;
+                                } else if status.state
+                                    == xentinel_protocol::messages::UpdateState::RolledBack
+                                {
+                                    let _ = db::append_audit_log(
+                                        state.db.pool(),
+                                        db::NewAuditLog {
+                                            admin_id: None,
+                                            device_id: Some(device_id),
+                                            action: "device_update_rolled_back",
+                                            target_type: Some("agent_release"),
+                                            target_id: Some(&status.version),
+                                            target_label: Some(&status.version),
+                                            detail: status.detail.as_deref(),
+                                            ip_address: None,
+                                            details_json: serde_json::json!({
+                                                "version": status.version,
+                                                "state": "rolled_back",
+                                                "reason": status.detail,
+                                            }),
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
                     }
                     _ => {
                         if !state.hub.touch_seen(device_id, conn_id) {

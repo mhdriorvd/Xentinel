@@ -1,13 +1,13 @@
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use rand_core::{OsRng, RngCore};
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sysinfo::{Disks, System};
 use uuid::Uuid;
-use xentinel_protocol::auth::sha256_hex;
+use xentinel_protocol::auth::{sha256_hex, ReleaseManifest};
 use xentinel_protocol::messages::{DiskInfo, ServerMessage, ShellKind};
 
 use crate::auth::{
@@ -24,10 +24,11 @@ use crate::auth::{
     verify_password, AdminRole, AdminUserResponse, AuthAdmin, SESSION_TTL_SECS,
 };
 use crate::db::{
-    self, append_audit_log, DeviceRow, EnrollmentTokenRow, NewAuditLog, ShellJobRow,
+    self, append_audit_log, AgentReleaseRow, DeviceRow, DeviceUpdateStatusRow, EnrollmentTokenRow,
+    NewAuditLog, ShellJobRow,
 };
 use crate::ws_hub::AgentPresence;
-use crate::{ApiError, AppState};
+use crate::{validate_release_version, ApiError, AppState};
 
 const MIN_ADMIN_PASSWORD_LEN: usize = 10;
 const DEFAULT_AUDIT_LIMIT: i64 = 200;
@@ -40,6 +41,9 @@ const MAX_TOKEN_EXPIRY_HOURS: i64 = 87_600;
 const IDLE_STATUS_THRESHOLD_SECS: u64 = 300;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const RELEASE_UPLOAD_BODY_LIMIT: usize = 24 * 1024 * 1024;
+const MAX_RELEASE_BINARY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RELEASE_NOTES_LEN: usize = 2000;
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -314,6 +318,16 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/enrollment-tokens/{id}",
             delete(delete_enrollment_token_handler),
+        )
+        .route("/api/v1/admin/releases", get(list_releases_handler))
+        .route(
+            "/api/v1/admin/releases/{version}/rollout",
+            post(rollout_release_handler),
+        )
+        .merge(
+            Router::new()
+                .route("/api/v1/admin/releases", post(upload_release_handler))
+                .layer(DefaultBodyLimit::max(RELEASE_UPLOAD_BODY_LIMIT)),
         )
 }
 
@@ -929,4 +943,334 @@ async fn delete_enrollment_token_handler(
     .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadReleaseRequest {
+    pub version: String,
+    pub sha256: String,
+    pub signature_b64: String,
+    pub binary_b64: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RolloutReleaseRequest {
+    pub target: String,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct ReleaseRolloutCounts {
+    pub pending: usize,
+    pub downloading: usize,
+    pub updated: usize,
+    pub rolled_back: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceUpdateStatusResponse {
+    pub device_id: Uuid,
+    pub hostname: String,
+    pub group_name: Option<String>,
+    pub state: String,
+    pub detail: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentReleaseResponse {
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub signature_b64: String,
+    pub channel: String,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub counts: ReleaseRolloutCounts,
+    pub devices: Vec<DeviceUpdateStatusResponse>,
+}
+
+fn build_release_response(
+    release: AgentReleaseRow,
+    statuses: Vec<DeviceUpdateStatusRow>,
+) -> AgentReleaseResponse {
+    let mut counts = ReleaseRolloutCounts::default();
+    let devices: Vec<DeviceUpdateStatusResponse> = statuses
+        .into_iter()
+        .map(|s| {
+            counts.total += 1;
+            match s.state.as_str() {
+                "pending" => counts.pending += 1,
+                "downloading" => counts.downloading += 1,
+                "updated" => counts.updated += 1,
+                "rolled_back" => counts.rolled_back += 1,
+                _ => {}
+            }
+            DeviceUpdateStatusResponse {
+                device_id: s.device_id,
+                hostname: s.hostname,
+                group_name: s.group_name,
+                state: s.state,
+                detail: s.detail,
+                updated_at: s.updated_at,
+            }
+        })
+        .collect();
+
+    AgentReleaseResponse {
+        version: release.version,
+        sha256: release.sha256,
+        size_bytes: release.size_bytes,
+        signature_b64: release.signature_b64,
+        channel: release.channel,
+        created_by: release.created_by,
+        created_at: release.created_at,
+        counts,
+        devices,
+    }
+}
+
+async fn list_releases_handler(
+    State(state): State<AppState>,
+    _admin: AuthAdmin,
+) -> Result<Json<Vec<AgentReleaseResponse>>, ApiError> {
+    let releases = db::list_agent_releases(state.db.pool()).await?;
+    let statuses = db::list_device_update_statuses(state.db.pool(), None).await?;
+    let mut by_version: std::collections::HashMap<String, Vec<DeviceUpdateStatusRow>> =
+        std::collections::HashMap::new();
+    for status in statuses {
+        by_version
+            .entry(status.version.clone())
+            .or_default()
+            .push(status);
+    }
+
+    let out = releases
+        .into_iter()
+        .map(|rel| {
+            let dev_rows = by_version.remove(&rel.version).unwrap_or_default();
+            build_release_response(rel, dev_rows)
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+async fn upload_release_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Json(payload): Json<UploadReleaseRequest>,
+) -> Result<(StatusCode, Json<AgentReleaseResponse>), ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin])?;
+
+    let version = payload.version.trim();
+    validate_release_version(version).map_err(ApiError::bad_request)?;
+
+    let sha256 = payload.sha256.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_request("sha256 harus berupa 64 karakter hex."));
+    }
+
+    let sig_trimmed = payload.signature_b64.trim();
+    let sig_bytes = STANDARD
+        .decode(sig_trimmed)
+        .map_err(|_| ApiError::bad_request("signature_b64 bukan base64 valid."))?;
+    if sig_bytes.len() != 64 {
+        return Err(ApiError::bad_request(
+            "signature_b64 harus berukuran tepat 64 byte (Ed25519).",
+        ));
+    }
+
+    let binary_bytes = STANDARD
+        .decode(payload.binary_b64.trim())
+        .map_err(|_| ApiError::bad_request("binary_b64 bukan base64 valid."))?;
+    if binary_bytes.is_empty() {
+        return Err(ApiError::bad_request("Biner rilis tidak boleh kosong."));
+    }
+    if binary_bytes.len() > MAX_RELEASE_BINARY_BYTES {
+        return Err(ApiError::bad_request(
+            "Ukuran biner rilis melebihi batas 16 MiB.",
+        ));
+    }
+
+    let actual_sha = sha256_hex(&binary_bytes);
+    if actual_sha != sha256 {
+        return Err(ApiError::bad_request(
+            "SHA-256 biner tidak cocok dengan nilai sha256 yang dikirim.",
+        ));
+    }
+
+    let notes = payload
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if notes.is_some_and(|n| n.len() > MAX_RELEASE_NOTES_LEN) {
+        return Err(ApiError::bad_request(
+            "Catatan rilis maksimal 2000 karakter.",
+        ));
+    }
+
+    if db::find_agent_release(state.db.pool(), version)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::conflict("Versi rilis sudah terdaftar."));
+    }
+
+    tokio::fs::create_dir_all(&state.releases_dir)
+        .await
+        .map_err(|err| {
+            eprintln!("failed to create releases dir: {err}");
+            ApiError::internal("Gagal menyiapkan direktori penyimpanan rilis.")
+        })?;
+    let file_path = state.releases_dir.join(format!("{version}.bin"));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file_path)
+        .await
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                ApiError::conflict("File rilis untuk versi ini sudah ada.")
+            } else {
+                eprintln!("failed to create release file: {err}");
+                ApiError::internal("Gagal menyimpan file biner rilis.")
+            }
+        })?;
+    use tokio::io::AsyncWriteExt as _;
+    if let Err(err) = file.write_all(&binary_bytes).await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&file_path).await;
+        eprintln!("failed to write release file: {err}");
+        return Err(ApiError::internal("Gagal menulis file biner rilis."));
+    }
+    let _ = file.flush().await;
+    drop(file);
+
+    let file_path_str = file_path.to_string_lossy().to_string();
+    let inserted = match db::insert_agent_release(
+        state.db.pool(),
+        version,
+        &actual_sha,
+        binary_bytes.len() as i64,
+        sig_trimmed,
+        &file_path_str,
+        admin.id,
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            let _ = tokio::fs::remove_file(&file_path).await;
+            return Err(ApiError::conflict("Versi rilis sudah terdaftar."));
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&file_path).await;
+            return Err(err.into());
+        }
+    };
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: None,
+            action: "release_uploaded",
+            target_type: Some("agent_release"),
+            target_id: Some(version),
+            target_label: Some(version),
+            detail: notes.or(Some("signed agent release uploaded")),
+            ip_address: Some(&client_ip),
+            details_json: json!({
+                "version": version,
+                "sha256": actual_sha,
+                "size_bytes": binary_bytes.len(),
+                "notes": notes,
+            }),
+        },
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(build_release_response(inserted, vec![]))))
+}
+
+async fn rollout_release_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Path(version): Path<String>,
+    Json(payload): Json<RolloutReleaseRequest>,
+) -> Result<Json<AgentReleaseResponse>, ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin])?;
+    validate_release_version(&version).map_err(ApiError::bad_request)?;
+
+    let target = payload.target.trim().to_ascii_lowercase();
+    let target_all = match target.as_str() {
+        "canary" => false,
+        "all" => true,
+        _ => {
+            return Err(ApiError::bad_request(
+                "target rollout tidak valid (gunakan 'canary' atau 'all').",
+            ));
+        }
+    };
+
+    let Some((release, target_ids)) =
+        db::prepare_release_rollout(state.db.pool(), &version, target_all).await?
+    else {
+        return Err(ApiError::not_found("Rilis agen tidak ditemukan."));
+    };
+
+    let manifest = ReleaseManifest {
+        version: release.version.clone(),
+        sha256: release.sha256.clone(),
+        size_bytes: release.size_bytes.max(0) as u64,
+        signature: release.signature_b64.clone(),
+    };
+    let download_url = format!("/api/v1/agent/releases/{}/binary", release.version);
+    let msg = ServerMessage::TriggerUpdate {
+        manifest,
+        download_url,
+    };
+
+    let mut dispatched_online = 0usize;
+    for device_id in &target_ids {
+        if state.hub.try_send_to_device(*device_id, &msg).is_ok() {
+            dispatched_online += 1;
+        }
+    }
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: None,
+            action: "release_rollout",
+            target_type: Some("agent_release"),
+            target_id: Some(&release.version),
+            target_label: Some(&release.version),
+            detail: Some(&format!(
+                "target={target} queued={} online_dispatched={dispatched_online}",
+                target_ids.len()
+            )),
+            ip_address: Some(&client_ip),
+            details_json: json!({
+                "version": release.version,
+                "target": target,
+                "channel": release.channel,
+                "queued_devices": target_ids.len(),
+                "dispatched_online": dispatched_online,
+            }),
+        },
+    )
+    .await?;
+
+    let statuses = db::list_device_update_statuses(state.db.pool(), Some(&release.version)).await?;
+    Ok(Json(build_release_response(release, statuses)))
 }

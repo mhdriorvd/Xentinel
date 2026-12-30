@@ -489,7 +489,7 @@ export function DashboardPage() {
                 className="fs-2"
                 style={{ color: "var(--color-muted-foreground)" }}
               >
-                UI rollout Canary disiapkan di Task 9.
+                Kelola rilis bertanda tangan dan rollout Canary.
               </span>
               <Link
                 to="/releases"

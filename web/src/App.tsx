@@ -8,7 +8,8 @@ import { DevicesPage } from "./pages/DevicesPage";
 import { DeviceDetailPage } from "./pages/DeviceDetailPage";
 import { AuditLogPage, SettingsPage } from "./pages/AuditSettingsPage";
 import { RemoteConsolePage } from "./pages/RemoteConsolePage";
-import { PhasePlaceholderPage, ReleasesStubPage } from "./pages/StubPages";
+import { ReleasesPage } from "./pages/ReleasesPage";
+import { PhasePlaceholderPage } from "./pages/StubPages";
 import type { ReactNode } from "react";
 
 function ProtectedLayout({
@@ -115,7 +116,7 @@ export function AppRoutes() {
         path="/releases"
         element={
           <ProtectedLayout>
-            <ReleasesStubPage />
+            <ReleasesPage />
           </ProtectedLayout>
         }
       />

@@ -1,0 +1,665 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::{Connection, PgConnection};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use xentinel_protocol::auth::{generate_keypair, sha256_hex, sign_bytes, ReleaseManifest, SigningKey};
+use xentinel_protocol::messages::{AgentMessage, ServerMessage, UpdateState, UpdateStatus};
+use xentinel_server::auth::AdminRole;
+use xentinel_server::db::Db;
+use xentinel_server::{build_app, AppState};
+
+const TEST_DB_ADVISORY_LOCK_KEY: i64 = 88_421_005;
+const CANARY_GROUP_ID: Uuid = Uuid::from_u128(2);
+
+fn test_database_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:5432/xentinel_test".into())
+}
+
+struct TestServerGuard {
+    _lock_conn: PgConnection,
+    _local: tokio::sync::MutexGuard<'static, ()>,
+    releases_dir: PathBuf,
+}
+
+impl Drop for TestServerGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.releases_dir);
+    }
+}
+
+static TEST_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn setup_server() -> (axum::Router, AppState, SocketAddr, TestServerGuard) {
+    let local = TEST_DB_LOCK.lock().await;
+    let url = test_database_url();
+    let mut lock_conn = PgConnection::connect(&url)
+        .await
+        .expect("connect advisory lock conn");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(TEST_DB_ADVISORY_LOCK_KEY)
+        .execute(&mut lock_conn)
+        .await
+        .expect("acquire postgres test lock");
+
+    let db = Db::connect(&url)
+        .await
+        .expect("connect to local PostgreSQL test database");
+    db.migrate().await.expect("run migrations");
+    sqlx::query(
+        "TRUNCATE TABLE audit_logs, admin_sessions, shell_jobs, device_update_status, agent_releases, devices, enrollment_tokens, admins CASCADE",
+    )
+    .execute(db.pool())
+    .await
+    .expect("clean test tables");
+
+    let releases_dir = std::env::temp_dir().join(format!("xentinel-rel-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&releases_dir).expect("create temp releases dir");
+
+    let state = AppState::new(db, false).with_releases_dir(releases_dir.clone());
+    let app = build_app(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            server_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    (
+        app,
+        state,
+        addr,
+        TestServerGuard {
+            _lock_conn: lock_conn,
+            _local: local,
+            releases_dir,
+        },
+    )
+}
+
+async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes()
+        .to_vec()
+}
+
+async fn body_json(response: axum::response::Response) -> Value {
+    let bytes = body_bytes(response).await;
+    serde_json::from_slice(&bytes).expect("parse JSON body")
+}
+
+async fn login_cookie(app: &axum::Router, email: &str, password: &str) -> String {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "email": email, "password": password }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    res.headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn create_user(
+    app: &axum::Router,
+    super_cookie: &str,
+    email: &str,
+    role: AdminRole,
+) -> String {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/users")
+                .header(header::COOKIE, super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": email,
+                        "display_name": email,
+                        "password": "StrongPassword!2026",
+                        "role": role
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    login_cookie(app, email, "StrongPassword!2026").await
+}
+
+async fn enroll_device(
+    app: &axum::Router,
+    cookie: &str,
+    hostname: &str,
+    fingerprint: &str,
+) -> (Uuid, SigningKey) {
+    let tok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/enrollment-tokens")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "label": format!("tok-{hostname}"), "max_uses": 5, "expires_in_hours": 24 })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok = body_json(tok_res).await["token"].as_str().unwrap().to_string();
+
+    let (sk, pk) = generate_keypair();
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/agent/enroll")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enrollment_token": tok,
+                        "hostname": hostname,
+                        "public_key_b64": STANDARD.encode(pk.to_bytes()),
+                        "hardware_fingerprint": fingerprint,
+                        "agent_version": "0.1.0"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let device_id = Uuid::parse_str(body_json(res).await["device_id"].as_str().unwrap()).unwrap();
+    (device_id, sk)
+}
+
+async fn connect_ws(
+    addr: SocketAddr,
+    device_id: Uuid,
+    sk: &SigningKey,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/agent?device_id={device_id}"))
+            .await
+            .expect("ws connect");
+
+    let challenge = match ws.next().await.unwrap().unwrap() {
+        WsMessage::Text(t) => serde_json::from_str::<ServerMessage>(&t).unwrap(),
+        other => panic!("expected challenge, got {other:?}"),
+    };
+    let nonce = match challenge {
+        ServerMessage::AuthChallenge { nonce } => STANDARD.decode(nonce).unwrap(),
+        other => panic!("unexpected challenge msg: {other:?}"),
+    };
+
+    let auth = AgentMessage::AuthResponse {
+        device_id,
+        signature_b64: STANDARD.encode(sign_bytes(sk, &nonce)),
+    };
+    ws.send(WsMessage::Text(serde_json::to_string(&auth).unwrap().into()))
+        .await
+        .unwrap();
+
+    match ws.next().await.unwrap().unwrap() {
+        WsMessage::Text(t) => {
+            assert!(matches!(
+                serde_json::from_str::<ServerMessage>(&t).unwrap(),
+                ServerMessage::AuthOk { .. }
+            ));
+        }
+        other => panic!("expected AuthOk, got {other:?}"),
+    }
+    ws
+}
+
+#[tokio::test]
+async fn super_admin_upload_canary_rollout_status_tracking_and_promote_all() {
+    let (app, state, addr, _guard) = setup_server().await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let super_cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+
+    let (canary_id, canary_sk) =
+        enroll_device(&app, &super_cookie, "LAP-CANARY-01", "FP-CANARY-01").await;
+    let (default_id, default_sk) =
+        enroll_device(&app, &super_cookie, "LAP-DEFAULT-01", "FP-DEFAULT-01").await;
+
+    // Assign first device to Canary group.
+    sqlx::query("UPDATE devices SET group_id = $2 WHERE id = $1")
+        .bind(canary_id)
+        .bind(CANARY_GROUP_ID)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+    let mut canary_ws = connect_ws(addr, canary_id, &canary_sk).await;
+    let mut default_ws = connect_ws(addr, default_id, &default_sk).await;
+
+    // Sign a fake release binary payload.
+    let (rel_sk, _) = generate_keypair();
+    let payload = b"MZ-xentinel-service-v0.2.0-signed-payload";
+    let sha = sha256_hex(payload);
+    let manifest = ReleaseManifest::signed("0.2.0", &sha, payload.len() as u64, &rel_sk);
+
+    let upload_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "version": "0.2.0",
+                        "sha256": sha,
+                        "signature_b64": manifest.signature,
+                        "binary_b64": STANDARD.encode(payload),
+                        "notes": "Canary build 0.2.0"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_res.status(), StatusCode::CREATED);
+    let uploaded = body_json(upload_res).await;
+    assert_eq!(uploaded["version"], "0.2.0");
+    assert_eq!(uploaded["channel"], "canary");
+    assert_eq!(uploaded["size_bytes"], payload.len());
+
+    // Agent binary download endpoint streams identical bytes and sha256 header.
+    let dl_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agent/releases/0.2.0/binary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_res.status(), StatusCode::OK);
+    assert_eq!(
+        dl_res.headers().get("x-xentinel-sha256").unwrap().to_str().unwrap(),
+        sha
+    );
+    assert_eq!(body_bytes(dl_res).await, payload);
+
+    // Rollout to Canary pushes TriggerUpdate ONLY to Canary device.
+    let canary_rollout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases/0.2.0/rollout")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "target": "canary" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(canary_rollout.status(), StatusCode::OK);
+    let canary_summary = body_json(canary_rollout).await;
+    assert_eq!(canary_summary["channel"], "canary");
+    assert_eq!(canary_summary["counts"]["pending"], 1);
+    assert_eq!(canary_summary["counts"]["total"], 1);
+
+    // Canary receives TriggerUpdate.
+    let canary_frame = tokio::time::timeout(Duration::from_secs(3), canary_ws.next())
+        .await
+        .expect("canary receives TriggerUpdate")
+        .unwrap()
+        .unwrap();
+    match canary_frame {
+        WsMessage::Text(text) => match serde_json::from_str::<ServerMessage>(&text).unwrap() {
+            ServerMessage::TriggerUpdate {
+                manifest: got_manifest,
+                download_url,
+            } => {
+                assert_eq!(got_manifest.version, "0.2.0");
+                assert_eq!(got_manifest.sha256, sha);
+                assert_eq!(got_manifest.size_bytes, payload.len() as u64);
+                assert_eq!(download_url, "/api/v1/agent/releases/0.2.0/binary");
+            }
+            other => panic!("expected TriggerUpdate for canary, got {other:?}"),
+        },
+        other => panic!("unexpected frame: {other:?}"),
+    }
+
+    // Default device MUST NOT receive TriggerUpdate during canary rollout.
+    let default_unexpected = tokio::time::timeout(Duration::from_millis(250), default_ws.next()).await;
+    assert!(
+        default_unexpected.is_err(),
+        "default device must not receive canary TriggerUpdate"
+    );
+
+    // Canary reports Downloading then Updated via WSS.
+    for state_val in [UpdateState::Downloading, UpdateState::Updated] {
+        let msg = AgentMessage::UpdateStatus(UpdateStatus {
+            version: "0.2.0".into(),
+            state: state_val,
+            detail: Some(format!("state={state_val:?}")),
+            timestamp: Utc::now(),
+        });
+        canary_ws
+            .send(WsMessage::Text(serde_json::to_string(&msg).unwrap().into()))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (canary_ver,): (Option<String>,) =
+        sqlx::query_as("SELECT agent_version FROM devices WHERE id = $1")
+            .bind(canary_id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(canary_ver.as_deref(), Some("0.2.0"));
+
+    // Promote to All: channel becomes "stable", Default receives TriggerUpdate,
+    // already-updated Canary does NOT get downgraded or re-notified.
+    let promote_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases/0.2.0/rollout")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "target": "all" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promote_res.status(), StatusCode::OK);
+    let promoted = body_json(promote_res).await;
+    assert_eq!(promoted["channel"], "stable");
+    assert_eq!(promoted["counts"]["updated"], 1);
+    assert_eq!(promoted["counts"]["pending"], 1);
+    assert_eq!(promoted["counts"]["total"], 2);
+
+    let default_frame = tokio::time::timeout(Duration::from_secs(3), default_ws.next())
+        .await
+        .expect("default receives TriggerUpdate on promote all")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        default_frame,
+        WsMessage::Text(ref t) if matches!(serde_json::from_str::<ServerMessage>(t).unwrap(), ServerMessage::TriggerUpdate { .. })
+    ));
+
+    let canary_repeat = tokio::time::timeout(Duration::from_millis(200), canary_ws.next()).await;
+    assert!(
+        canary_repeat.is_err(),
+        "already-updated canary device must not be re-pushed on promote all"
+    );
+
+    // Default reports RolledBack -> agent_version MUST remain "0.1.0".
+    let rb = AgentMessage::UpdateStatus(UpdateStatus {
+        version: "0.2.0".into(),
+        state: UpdateState::RolledBack,
+        detail: Some("60s health check timeout".into()),
+        timestamp: Utc::now(),
+    });
+    default_ws
+        .send(WsMessage::Text(serde_json::to_string(&rb).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (default_ver,): (Option<String>,) =
+        sqlx::query_as("SELECT agent_version FROM devices WHERE id = $1")
+            .bind(default_id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(default_ver.as_deref(), Some("0.1.0"));
+
+    // GET /api/v1/admin/releases returns bare array with counts and device entries.
+    let list_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/releases")
+                .header(header::COOKIE, &super_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list = body_json(list_res).await;
+    let arr = list.as_array().expect("bare array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["counts"]["updated"], 1);
+    assert_eq!(arr[0]["counts"]["rolled_back"], 1);
+    assert_eq!(arr[0]["devices"].as_array().unwrap().len(), 2);
+
+    let audit_actions: Vec<(String,)> = sqlx::query_as(
+        "SELECT action FROM audit_logs WHERE action IN ('release_uploaded', 'release_rollout') ORDER BY created_at ASC",
+    )
+    .fetch_all(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit_actions.len(), 3);
+    assert_eq!(audit_actions[0].0, "release_uploaded");
+    assert_eq!(audit_actions[1].0, "release_rollout");
+    assert_eq!(audit_actions[2].0, "release_rollout");
+
+    let _ = canary_ws.close(None).await;
+    let _ = default_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn releases_rbac_and_validation_reject_non_super_admin_and_traversal() {
+    let (app, state, _addr, _guard) = setup_server().await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let super_cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+    let op_cookie = create_user(&app, &super_cookie, "op@xentinel.local", AdminRole::ItOperator).await;
+    let aud_cookie = create_user(&app, &super_cookie, "aud@xentinel.local", AdminRole::Auditor).await;
+
+    let (rel_sk, _) = generate_keypair();
+    let payload = b"binary-bytes";
+    let sha = sha256_hex(payload);
+    let manifest = ReleaseManifest::signed("0.2.0", &sha, payload.len() as u64, &rel_sk);
+
+    // ItOperator and Auditor can GET releases, but get 403 on upload and rollout.
+    for role_cookie in [&op_cookie, &aud_cookie] {
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/releases")
+                    .header(header::COOKIE, role_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+
+        let post_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/releases")
+                    .header(header::COOKIE, role_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "version": "0.2.0",
+                            "sha256": sha,
+                            "signature_b64": manifest.signature,
+                            "binary_b64": STANDARD.encode(payload)
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), StatusCode::FORBIDDEN);
+
+        let rollout_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/releases/0.2.0/rollout")
+                    .header(header::COOKIE, role_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "target": "canary" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rollout_res.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Path traversal & bad version rejected on upload and download.
+    for bad_ver in ["../evil", "1..2", ".hidden", "v1/2", r"v1\2"] {
+        let bad_upload = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/releases")
+                    .header(header::COOKIE, &super_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "version": bad_ver,
+                            "sha256": sha,
+                            "signature_b64": manifest.signature,
+                            "binary_b64": STANDARD.encode(payload)
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_upload.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for version {bad_ver}"
+        );
+    }
+
+    let bad_dl = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/agent/releases/..secret/binary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_dl.status(), StatusCode::BAD_REQUEST);
+
+    // SHA-256 mismatch rejected.
+    let bad_sha = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "version": "0.2.1",
+                        "sha256": "0".repeat(64),
+                        "signature_b64": manifest.signature,
+                        "binary_b64": STANDARD.encode(payload)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_sha.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid signature length rejected.
+    let bad_sig = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "version": "0.2.2",
+                        "sha256": sha,
+                        "signature_b64": STANDARD.encode(b"too-short"),
+                        "binary_b64": STANDARD.encode(payload)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_sig.status(), StatusCode::BAD_REQUEST);
+}

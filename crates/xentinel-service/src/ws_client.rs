@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -14,7 +16,8 @@ use uuid::Uuid;
 use xentinel_protocol::auth::{sign_bytes, SigningKey};
 use xentinel_protocol::frames::{decode_input_event, RemoteInputEvent};
 use xentinel_protocol::messages::{
-    AgentMessage, QualityPreset, RemoteMode, ServerMessage, ShellResult, SpecialKey,
+    AgentMessage, QualityPreset, RemoteMode, ServerMessage, ShellResult, SpecialKey, UpdateState,
+    UpdateStatus,
 };
 
 use crate::inventory::{collect_hardware_inventory, current_console_user};
@@ -23,6 +26,11 @@ use crate::session_mgr::{
     HelperEvent,
 };
 use crate::shell::run_oneshot_command;
+use crate::updater::{
+    apply_staged_update, download_release_binary, load_release_pubkey, run_post_update_watchdog,
+    validate_release_version, UpdateOutcome, UpdatePaths, DEFAULT_CHECKIN_DEADLINE,
+    MAX_RELEASE_BINARY_BYTES,
+};
 
 pub const DEFAULT_OFFLINE_QUEUE_MAX_BYTES: usize = 100 * 1024 * 1024;
 pub const BACKOFF_STEPS_SECS: [u64; 5] = [2, 4, 8, 16, 30];
@@ -226,6 +234,13 @@ pub struct WsLoopConfig {
     pub agent_version: String,
     pub queue_dir: PathBuf,
     pub queue_max_bytes: usize,
+    pub update_paths: UpdatePaths,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeExit {
+    Shutdown,
+    RestartForUpdate,
 }
 
 struct ActiveRemoteSession {
@@ -236,19 +251,28 @@ struct ActiveRemoteSession {
 }
 
 /// Runs the full endpoint runtime bridging `xentinel-server` WSS, `HelperBridge`
-/// (DXGI/Winlogon capture + `SendSAS`), one-shot shell execution, and 6h
-/// hardware inventory pushes.
+/// (DXGI/Winlogon capture + `SendSAS`), one-shot shell execution, signed
+/// auto-update staging/watchdog, and 6h hardware inventory pushes.
 pub async fn run_agent_runtime(
     cfg: WsLoopConfig,
     bridge: &mut HelperBridge,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<RuntimeExit> {
+    let server_url = cfg.server_url.clone();
+    let agent_version = cfg.agent_version.clone();
+    let queue_dir = cfg.queue_dir.clone();
+    let queue_max_bytes = cfg.queue_max_bytes;
+    let update_paths = cfg.update_paths.clone();
+
     let (outbound_tx, outbound_rx) = mpsc::channel::<AgentMessage>(OUTBOUND_TEXT_CAP);
     let (outbound_binary_tx, outbound_binary_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_BIN_CAP);
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<WsControlEvent>();
     let (inbound_binary_tx, mut inbound_binary_rx) = mpsc::channel::<Vec<u8>>(INBOUND_BIN_CAP);
+    let (checkin_tx, checkin_rx) = watch::channel(false);
+    let (restart_tx, mut restart_rx) = watch::channel(false);
+    let update_in_progress = Arc::new(AtomicBool::new(false));
 
-    let ws_shutdown = shutdown.clone();
+    let (ws_stop_tx, ws_stop_rx) = watch::channel(*shutdown.borrow());
     let ws_task = tokio::spawn(run_ws_loop(
         cfg,
         WsMediaChannels {
@@ -257,8 +281,47 @@ pub async fn run_agent_runtime(
             control_tx,
             inbound_binary_tx,
         },
-        ws_shutdown,
+        ws_stop_rx,
     ));
+
+    let watchdog_task = if update_paths.pending_marker.exists() {
+        let wd_paths = update_paths.clone();
+        let wd_out = outbound_tx.clone();
+        let wd_restart = restart_tx.clone();
+        Some(tokio::spawn(async move {
+            match run_post_update_watchdog(wd_paths, checkin_rx, DEFAULT_CHECKIN_DEADLINE).await {
+                Ok(Some(UpdateOutcome::Confirmed { version })) => {
+                    let _ = wd_out
+                        .send(AgentMessage::UpdateStatus(UpdateStatus {
+                            version,
+                            state: UpdateState::Updated,
+                            detail: Some("post-update check-in confirmed".into()),
+                            timestamp: Utc::now(),
+                        }))
+                        .await;
+                }
+                Ok(Some(UpdateOutcome::RolledBack { version, reason })) => {
+                    let msg = AgentMessage::UpdateStatus(UpdateStatus {
+                        version,
+                        state: UpdateState::RolledBack,
+                        detail: Some(reason),
+                        timestamp: Utc::now(),
+                    });
+                    if let Ok(mut q) = OfflineQueue::open(&queue_dir, queue_max_bytes) {
+                        let _ = q.push(&msg);
+                    }
+                    let _ = wd_out.try_send(msg);
+                    let _ = wd_restart.send(true);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("xentinel-service update watchdog error: {err:#}");
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let mut desktop_poll = tokio::time::interval(DESKTOP_POLL_INTERVAL);
     desktop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -267,11 +330,18 @@ pub async fn run_agent_runtime(
     inventory_timer.reset();
 
     let mut active: Option<ActiveRemoteSession> = None;
+    let mut exit_kind = RuntimeExit::Shutdown;
 
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = restart_rx.changed() => {
+                if *restart_rx.borrow() {
+                    exit_kind = RuntimeExit::RestartForUpdate;
                     break;
                 }
             }
@@ -297,6 +367,7 @@ pub async fn run_agent_runtime(
                 };
                 match ev {
                     WsControlEvent::Connected => {
+                        let _ = checkin_tx.send(true);
                         inventory_timer.reset();
                         spawn_inventory_push(outbound_tx.clone());
                     }
@@ -311,6 +382,11 @@ pub async fn run_agent_runtime(
                             bridge,
                             &mut active,
                             &outbound_tx,
+                            &server_url,
+                            &agent_version,
+                            &update_paths,
+                            &restart_tx,
+                            &update_in_progress,
                         )
                         .await;
                     }
@@ -395,16 +471,26 @@ pub async fn run_agent_runtime(
     if active.take().is_some() && bridge.is_connected() {
         let _ = bridge.send_command(&HelperCommand::StopCapture).await;
     }
+    let _ = ws_stop_tx.send(true);
     bridge.shutdown().await;
     let _ = ws_task.await;
-    Ok(())
+    if let Some(wd) = watchdog_task {
+        wd.abort();
+    }
+    Ok(exit_kind)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_message(
     msg: ServerMessage,
     bridge: &mut HelperBridge,
     active: &mut Option<ActiveRemoteSession>,
     outbound_tx: &mpsc::Sender<AgentMessage>,
+    server_url: &str,
+    agent_version: &str,
+    update_paths: &UpdatePaths,
+    restart_tx: &watch::Sender<bool>,
+    update_in_progress: &Arc<AtomicBool>,
 ) {
     match msg {
         ServerMessage::StartCapture {
@@ -537,9 +623,84 @@ async fn handle_server_message(
                 let _ = bridge.send_command(&HelperCommand::StopCapture).await;
             }
         }
-        ServerMessage::AuthChallenge { .. }
-        | ServerMessage::AuthOk { .. }
-        | ServerMessage::TriggerUpdate { .. } => {}
+        ServerMessage::TriggerUpdate {
+            manifest,
+            download_url,
+        } => {
+            if let Err(err) = validate_release_version(&manifest.version) {
+                let _ = outbound_tx.try_send(AgentMessage::Error {
+                    code: "update_invalid_version".into(),
+                    message: err.to_string(),
+                });
+                return;
+            }
+            if update_in_progress
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let tx = outbound_tx.clone();
+            let srv_url = server_url.to_string();
+            let cur_ver = agent_version.to_string();
+            let paths = update_paths.clone();
+            let restart = restart_tx.clone();
+            let guard = Arc::clone(update_in_progress);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(AgentMessage::UpdateStatus(UpdateStatus {
+                        version: manifest.version.clone(),
+                        state: UpdateState::Downloading,
+                        detail: None,
+                        timestamp: Utc::now(),
+                    }))
+                    .await;
+
+                let step_result = async {
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(60))
+                        .build()
+                        .context("build HTTP client for update")?;
+                    let payload = download_release_binary(
+                        &client,
+                        &srv_url,
+                        &download_url,
+                        MAX_RELEASE_BINARY_BYTES,
+                    )
+                    .await?;
+                    let pubkey = load_release_pubkey()?;
+                    tokio::task::spawn_blocking(move || {
+                        apply_staged_update(
+                            &paths,
+                            &manifest,
+                            &payload,
+                            &pubkey,
+                            &cur_ver,
+                            DEFAULT_CHECKIN_DEADLINE,
+                        )
+                    })
+                    .await
+                    .context("join apply_staged_update task")?
+                }
+                .await;
+
+                match step_result {
+                    Ok(_) => {
+                        let _ = restart.send(true);
+                    }
+                    Err(err) => {
+                        guard.store(false, Ordering::SeqCst);
+                        let _ = tx
+                            .send(AgentMessage::Error {
+                                code: "update_failed".into(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            });
+        }
+        ServerMessage::AuthChallenge { .. } | ServerMessage::AuthOk { .. } => {}
     }
 }
 

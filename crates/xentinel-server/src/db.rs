@@ -934,3 +934,244 @@ pub async fn complete_shell_job(
     tx.commit().await?;
     Ok(())
 }
+
+pub const CANARY_DEVICE_GROUP_ID: Uuid = Uuid::from_u128(2);
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AgentReleaseRow {
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub signature_b64: String,
+    pub channel: String,
+    pub file_path: String,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DeviceUpdateStatusRow {
+    pub device_id: Uuid,
+    pub hostname: String,
+    pub group_name: Option<String>,
+    pub version: String,
+    pub state: String,
+    pub detail: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn update_state_to_db(state: xentinel_protocol::messages::UpdateState) -> &'static str {
+    use xentinel_protocol::messages::UpdateState;
+    match state {
+        UpdateState::Pending => "pending",
+        UpdateState::Downloading => "downloading",
+        UpdateState::Updated => "updated",
+        UpdateState::RolledBack => "rolled_back",
+    }
+}
+
+pub async fn insert_agent_release(
+    pool: &PgPool,
+    version: &str,
+    sha256: &str,
+    size_bytes: i64,
+    signature_b64: &str,
+    file_path: &str,
+    created_by_id: Uuid,
+) -> Result<AgentReleaseRow, sqlx::Error> {
+    sqlx::query_as::<_, AgentReleaseRow>(
+        "WITH inserted AS (
+            INSERT INTO agent_releases
+                (version, sha256, size_bytes, signature_b64, channel, file_path, created_by)
+            VALUES ($1, $2, $3, $4, 'canary', $5, $6)
+            RETURNING version, sha256, size_bytes, signature_b64, channel, file_path, created_by, created_at
+         )
+         SELECT i.version, i.sha256, i.size_bytes, i.signature_b64, i.channel, i.file_path,
+                a.email AS created_by, i.created_at
+         FROM inserted i
+         LEFT JOIN admins a ON a.id = i.created_by",
+    )
+    .bind(version)
+    .bind(sha256)
+    .bind(size_bytes)
+    .bind(signature_b64)
+    .bind(file_path)
+    .bind(created_by_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn find_agent_release(
+    pool: &PgPool,
+    version: &str,
+) -> Result<Option<AgentReleaseRow>, sqlx::Error> {
+    sqlx::query_as::<_, AgentReleaseRow>(
+        "SELECT r.version, r.sha256, r.size_bytes, r.signature_b64, r.channel, r.file_path,
+                a.email AS created_by, r.created_at
+         FROM agent_releases r
+         LEFT JOIN admins a ON a.id = r.created_by
+         WHERE r.version = $1",
+    )
+    .bind(version)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_agent_releases(pool: &PgPool) -> Result<Vec<AgentReleaseRow>, sqlx::Error> {
+    sqlx::query_as::<_, AgentReleaseRow>(
+        "SELECT r.version, r.sha256, r.size_bytes, r.signature_b64, r.channel, r.file_path,
+                a.email AS created_by, r.created_at
+         FROM agent_releases r
+         LEFT JOIN admins a ON a.id = r.created_by
+         ORDER BY r.created_at DESC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_device_update_statuses(
+    pool: &PgPool,
+    version: Option<&str>,
+) -> Result<Vec<DeviceUpdateStatusRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceUpdateStatusRow>(
+        "SELECT s.device_id, d.hostname, g.name AS group_name, s.version, s.state, s.detail, s.updated_at
+         FROM device_update_status s
+         INNER JOIN devices d ON d.id = s.device_id
+         LEFT JOIN device_groups g ON g.id = d.group_id
+         WHERE ($1::text IS NULL OR s.version = $1)
+         ORDER BY s.updated_at DESC, d.hostname ASC",
+    )
+    .bind(version)
+    .fetch_all(pool)
+    .await
+}
+
+/// Updates release channel, queues `pending` status for eligible non-revoked
+/// devices that have not already reached `updated`, and returns the release row
+/// alongside the device IDs that should be notified via `TriggerUpdate`.
+pub async fn prepare_release_rollout(
+    pool: &PgPool,
+    version: &str,
+    target_all: bool,
+) -> Result<Option<(AgentReleaseRow, Vec<Uuid>)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let next_channel = if target_all { "stable" } else { "canary" };
+
+    let updated = sqlx::query_scalar::<_, String>(
+        "UPDATE agent_releases SET channel = $2 WHERE version = $1 RETURNING version",
+    )
+    .bind(version)
+    .bind(next_channel)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if updated.is_none() {
+        return Ok(None);
+    }
+
+    let target_ids: Vec<Uuid> = if target_all {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT d.id
+             FROM devices d
+             LEFT JOIN device_update_status s
+               ON s.device_id = d.id AND s.version = $1
+             WHERE d.revoked = FALSE
+               AND COALESCE(s.state, '') <> 'updated'",
+        )
+        .bind(version)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT d.id
+             FROM devices d
+             INNER JOIN device_groups g ON g.id = d.group_id
+             LEFT JOIN device_update_status s
+               ON s.device_id = d.id AND s.version = $1
+             WHERE d.revoked = FALSE
+               AND g.name = 'Canary'
+               AND COALESCE(s.state, '') <> 'updated'",
+        )
+        .bind(version)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+
+    for device_id in &target_ids {
+        sqlx::query(
+            "INSERT INTO device_update_status (device_id, version, state, detail, updated_at)
+             VALUES ($1, $2, 'pending', 'queued for rollout', NOW())
+             ON CONFLICT (device_id, version) DO UPDATE SET
+                state = 'pending',
+                detail = 'queued for rollout',
+                updated_at = NOW()
+             WHERE device_update_status.state <> 'updated'",
+        )
+        .bind(device_id)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let row = sqlx::query_as::<_, AgentReleaseRow>(
+        "SELECT r.version, r.sha256, r.size_bytes, r.signature_b64, r.channel, r.file_path,
+                a.email AS created_by, r.created_at
+         FROM agent_releases r
+         LEFT JOIN admins a ON a.id = r.created_by
+         WHERE r.version = $1",
+    )
+    .bind(version)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some((row, target_ids)))
+}
+
+pub async fn record_device_update_status(
+    pool: &PgPool,
+    device_id: Uuid,
+    version: &str,
+    state: xentinel_protocol::messages::UpdateState,
+    detail: Option<&str>,
+    updated_at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let release_exists =
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agent_releases WHERE version = $1)")
+            .bind(version)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !release_exists {
+        return Ok(false);
+    }
+
+    sqlx::query(
+        "INSERT INTO device_update_status (device_id, version, state, detail, updated_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (device_id, version) DO UPDATE SET
+            state = EXCLUDED.state,
+            detail = EXCLUDED.detail,
+            updated_at = EXCLUDED.updated_at",
+    )
+    .bind(device_id)
+    .bind(version)
+    .bind(update_state_to_db(state))
+    .bind(detail)
+    .bind(updated_at)
+    .execute(&mut *tx)
+    .await?;
+
+    if state == xentinel_protocol::messages::UpdateState::Updated {
+        sqlx::query(
+            "UPDATE devices SET agent_version = $2 WHERE id = $1 AND revoked = FALSE",
+        )
+        .bind(device_id)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(true)
+}

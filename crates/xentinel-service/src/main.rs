@@ -17,8 +17,9 @@ use xentinel_service::session_mgr::{
     build_pipe_security_sddl, sibling_helper_exe, BridgeMode, HelperBridge, HelperCommand,
     HelperEvent,
 };
+use xentinel_service::updater::UpdatePaths;
 use xentinel_service::ws_client::{
-    run_agent_runtime, WsLoopConfig, DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
+    run_agent_runtime, RuntimeExit, WsLoopConfig, DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
 };
 
 const SERVICE_NAME: &str = "XentinelService";
@@ -238,6 +239,15 @@ async fn wait_for_ws_config(
                 let mut cfg = AgentConfig::load_from_dir(&dir)?
                     .context("config.json disappeared during enrollment retry")?;
                 let (device_id, signing_key) = ensure_enrolled(&mut cfg, apply_dacl).await?;
+                let install_dir = std::env::var_os("XENTINEL_INSTALL_DIR")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(PathBuf::from))
+                    })
+                    .unwrap_or_else(|| PathBuf::from(xentinel_service::updater::DEFAULT_INSTALL_DIR));
+                let update_paths = UpdatePaths::from_dirs(install_dir, &dir);
                 Ok(WsLoopConfig {
                     server_url: cfg.server_url,
                     device_id,
@@ -245,6 +255,7 @@ async fn wait_for_ws_config(
                     agent_version: env!("CARGO_PKG_VERSION").to_string(),
                     queue_dir: dir.join("queue"),
                     queue_max_bytes: DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
+                    update_paths,
                 })
             }
         },
@@ -278,7 +289,11 @@ async fn run_console() -> Result<()> {
         );
         let res = run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx).await;
         ctrl_c.abort();
-        return res;
+        if matches!(res, Ok(RuntimeExit::RestartForUpdate)) {
+            eprintln!("xentinel-service exiting with code 1 to complete staged update/rollback restart");
+            std::process::exit(1);
+        }
+        return res.map(|_| ());
     }
 
     if !*shutdown_rx.borrow() {
@@ -345,9 +360,15 @@ fn run_windows_service() -> Result<()> {
             let _ = shutdown_tx.send(true);
         });
 
+        let mut restart_for_update = false;
         let ws_cfg = wait_for_ws_config(data_dir, true, &mut shutdown_rx).await;
         if let Some(ws_cfg) = ws_cfg {
-            let _ = run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx).await;
+            if matches!(
+                run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx).await,
+                Ok(RuntimeExit::RestartForUpdate)
+            ) {
+                restart_for_update = true;
+            }
         } else {
             let mut desktop_poll = tokio::time::interval(DESKTOP_POLL_INTERVAL);
             desktop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -376,6 +397,10 @@ fn run_windows_service() -> Result<()> {
         }
         stopper.abort();
 
+        if restart_for_update {
+            // Non-zero exit triggers Windows SCM Failure Restart into the swapped or restored binary.
+            std::process::exit(1);
+        }
         set_state(ServiceState::StopPending, ServiceControlAccept::empty());
     });
 
