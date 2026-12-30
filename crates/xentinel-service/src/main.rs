@@ -230,6 +230,11 @@ fn run_windows_service() -> Result<()> {
                 _ = desktop_poll.tick() => {
                     let _ = bridge.ensure_active_desktop(CONNECT_TIMEOUT).await;
                 }
+                ev = bridge.recv_event(), if bridge.is_connected() => {
+                    if let Ok(HelperEvent::DesktopSwitched { .. }) = ev {
+                        let _ = bridge.ensure_active_desktop(CONNECT_TIMEOUT).await;
+                    }
+                }
             }
         }
 

@@ -1,9 +1,19 @@
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
+    DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use xentinel_helper::capture::{enable_dpi_awareness, enumerate_monitors, MonitorRect, ScreenCapturer};
 use xentinel_helper::input::{inject_input, virtual_desktop_bounds};
 use xentinel_protocol::frames::{
@@ -22,6 +32,11 @@ const ERROR_FILE_NOT_FOUND: i32 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_VIEW_INTERVAL: Duration = Duration::from_millis(500);
 const REMOTE_CONTROL_INTERVAL: Duration = Duration::from_millis(66);
+const DESKTOP_POLL_ACTIVE: Duration = Duration::from_millis(250);
+const DESKTOP_POLL_IDLE: Duration = Duration::from_secs(1);
+const CMD_CHANNEL_CAP: usize = 64;
+const CTRL_CHANNEL_CAP: usize = 32;
+const FRAME_CHANNEL_CAP: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct MonitorInfo {
@@ -72,8 +87,71 @@ enum HelperCommand {
 enum HelperEvent {
     Monitors { monitors: Vec<MonitorInfo> },
     CaptureStopped { reason: String },
+    DesktopSwitched { desktop: String },
     Pong,
     Error { message: String },
+}
+
+struct DesktopGuard(HDESK);
+
+impl Drop for DesktopGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseDesktop(self.0);
+            }
+        }
+    }
+}
+
+fn read_desktop_name(hdesk: HDESK) -> Result<String> {
+    let mut needed = 0u32;
+    let _ = unsafe {
+        GetUserObjectInformationW(HANDLE(hdesk.0), UOI_NAME, None, 0, Some(&mut needed))
+    };
+    if needed == 0 {
+        bail!("GetUserObjectInformationW(UOI_NAME) returned empty size");
+    }
+
+    let units = (needed as usize).div_ceil(size_of::<u16>());
+    let mut wide = vec![0u16; units];
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(hdesk.0),
+            UOI_NAME,
+            Some(wide.as_mut_ptr() as *mut c_void),
+            (wide.len() * size_of::<u16>()) as u32,
+            Some(&mut needed),
+        )
+    }
+    .context("GetUserObjectInformationW(UOI_NAME) failed")?;
+
+    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    Ok(String::from_utf16_lossy(&wide[..end]))
+}
+
+fn detect_thread_desktop_name() -> Option<&'static str> {
+    let hdesk = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok()?;
+    let name = read_desktop_name(hdesk).ok()?;
+    normalize_desktop_name(&name)
+}
+
+fn detect_input_desktop_name() -> Option<&'static str> {
+    let hdesk = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }
+        .ok()?;
+    let _guard = DesktopGuard(hdesk);
+    let name = read_desktop_name(hdesk).ok()?;
+    normalize_desktop_name(&name)
+}
+
+fn normalize_desktop_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("Winlogon") {
+        Some("Winlogon")
+    } else if name.eq_ignore_ascii_case("Default") {
+        Some("Default")
+    } else {
+        None
+    }
 }
 
 // Cancel-safe incremental frame reader so tokio::select! never loses bytes mid-frame.
@@ -163,10 +241,18 @@ async fn write_ipc_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) 
     Ok(())
 }
 
-async fn send_event<W: AsyncWrite + Unpin>(writer: &mut W, ev: &HelperEvent) -> Result<()> {
+fn encode_event(ev: &HelperEvent) -> Result<Vec<u8>> {
     let mut payload = vec![IPC_TAG_CONTROL];
     payload.extend_from_slice(&serde_json::to_vec(ev).context("serialize helper event")?);
-    write_ipc_frame(writer, &payload).await
+    Ok(payload)
+}
+
+async fn send_ctrl_event(ctrl_tx: &mpsc::Sender<Vec<u8>>, ev: &HelperEvent) -> Result<()> {
+    let payload = encode_event(ev)?;
+    ctrl_tx
+        .send(payload)
+        .await
+        .map_err(|_| anyhow::anyhow!("control outbound channel closed"))
 }
 
 fn decode_command(payload: &[u8]) -> Result<HelperCommand> {
@@ -287,29 +373,45 @@ fn main() -> Result<()> {
     rt.block_on(run_pipe_client(&pipe_name))
 }
 
+struct CaptureOutcome {
+    gen: u64,
+    capturer: ScreenCapturer,
+    encoded: Result<Option<Vec<u8>>>,
+}
+
 struct HelperState {
     monitors: Vec<MonitorRect>,
     mode: RemoteMode,
     quality: QualityPreset,
+    capturing: bool,
+    capture_gen: u64,
     capturer: Option<ScreenCapturer>,
+    in_flight: Option<JoinHandle<CaptureOutcome>>,
     ticker: Option<tokio::time::Interval>,
     sent_initial_frame: bool,
+    current_desktop: &'static str,
+    last_reported_desktop: Option<&'static str>,
 }
 
 impl HelperState {
-    fn new(monitors: Vec<MonitorRect>) -> Self {
+    fn new(monitors: Vec<MonitorRect>, current_desktop: &'static str) -> Self {
         Self {
             monitors,
             mode: RemoteMode::LiveView,
             quality: QualityPreset::Auto,
+            capturing: false,
+            capture_gen: 0,
             capturer: None,
+            in_flight: None,
             ticker: None,
             sent_initial_frame: false,
+            current_desktop,
+            last_reported_desktop: None,
         }
     }
 
     fn is_capturing(&self) -> bool {
-        self.capturer.is_some()
+        self.capturing
     }
 
     fn reset_ticker(&mut self) {
@@ -319,14 +421,36 @@ impl HelperState {
     }
 
     fn stop_capture(&mut self) {
+        self.capturing = false;
+        self.capture_gen = self.capture_gen.wrapping_add(1);
         self.capturer = None;
         self.ticker = None;
         self.sent_initial_frame = false;
     }
 
+    async fn check_desktop_switch(&mut self, ctrl_tx: &mpsc::Sender<Vec<u8>>) -> Result<()> {
+        let Some(input_desktop) = detect_input_desktop_name() else {
+            return Ok(());
+        };
+        if input_desktop != self.current_desktop && self.last_reported_desktop != Some(input_desktop)
+        {
+            self.last_reported_desktop = Some(input_desktop);
+            send_ctrl_event(
+                ctrl_tx,
+                &HelperEvent::DesktopSwitched {
+                    desktop: input_desktop.to_string(),
+                },
+            )
+            .await?;
+        } else if input_desktop == self.current_desktop {
+            self.last_reported_desktop = None;
+        }
+        Ok(())
+    }
+
     async fn handle_command(
         &mut self,
-        pipe: &mut NamedPipeClient,
+        ctrl_tx: &mpsc::Sender<Vec<u8>>,
         cmd: HelperCommand,
     ) -> Result<bool> {
         match cmd {
@@ -341,8 +465,8 @@ impl HelperState {
                     }
                 }
                 let Some(mon) = select_monitor(&self.monitors, monitor_id) else {
-                    send_event(
-                        pipe,
+                    send_ctrl_event(
+                        ctrl_tx,
                         &HelperEvent::Error {
                             message: "no display monitors available".into(),
                         },
@@ -352,14 +476,16 @@ impl HelperState {
                 };
                 self.mode = mode;
                 self.quality = quality;
-                self.capturer = Some(ScreenCapturer::new(mon, quality));
+                self.capturing = true;
+                self.capture_gen = self.capture_gen.wrapping_add(1);
                 self.sent_initial_frame = false;
+                self.capturer = Some(ScreenCapturer::new(mon, quality));
                 self.reset_ticker();
             }
             HelperCommand::StopCapture => {
                 self.stop_capture();
-                send_event(
-                    pipe,
+                send_ctrl_event(
+                    ctrl_tx,
                     &HelperEvent::CaptureStopped {
                         reason: "stopped".into(),
                     },
@@ -385,13 +511,14 @@ impl HelperState {
                     }
                 }
                 if let Some(mon) = select_monitor(&self.monitors, monitor_id) {
+                    self.capture_gen = self.capture_gen.wrapping_add(1);
+                    self.sent_initial_frame = false;
                     if let Some(cap) = self.capturer.as_mut() {
                         cap.set_monitor(mon);
-                        self.sent_initial_frame = false;
                     }
                 } else {
-                    send_event(
-                        pipe,
+                    send_ctrl_event(
+                        ctrl_tx,
                         &HelperEvent::Error {
                             message: format!("monitor id {monitor_id} not found"),
                         },
@@ -401,8 +528,8 @@ impl HelperState {
             }
             HelperCommand::InjectInput(ev) => {
                 if !self.is_capturing() || self.mode != RemoteMode::RemoteControl {
-                    send_event(
-                        pipe,
+                    send_ctrl_event(
+                        ctrl_tx,
                         &HelperEvent::Error {
                             message: "input ignored outside active RemoteControl mode".into(),
                         },
@@ -411,8 +538,8 @@ impl HelperState {
                     return Ok(false);
                 }
                 if matches!(ev, RemoteInputEvent::SpecialKey(SpecialKey::CtrlAltDel)) {
-                    send_event(
-                        pipe,
+                    send_ctrl_event(
+                        ctrl_tx,
                         &HelperEvent::Error {
                             message: "Ctrl+Alt+Del must be sent via SendSAS".into(),
                         },
@@ -421,8 +548,8 @@ impl HelperState {
                     return Ok(false);
                 }
                 if let Err(err) = inject_input(&ev, &self.monitors, virtual_desktop_bounds()) {
-                    send_event(
-                        pipe,
+                    send_ctrl_event(
+                        ctrl_tx,
                         &HelperEvent::Error {
                             message: format!("inject input failed: {err:#}"),
                         },
@@ -431,7 +558,7 @@ impl HelperState {
                 }
             }
             HelperCommand::Ping => {
-                send_event(pipe, &HelperEvent::Pong).await?;
+                send_ctrl_event(ctrl_tx, &HelperEvent::Pong).await?;
             }
             HelperCommand::Shutdown => {
                 self.stop_capture();
@@ -441,87 +568,369 @@ impl HelperState {
         Ok(false)
     }
 
-    async fn capture_and_send(&mut self, pipe: &mut NamedPipeClient) -> Result<()> {
-        let Some(cap) = self.capturer.as_mut() else {
-            return Ok(());
+    fn spawn_capture_if_ready(&mut self) {
+        if !self.capturing || self.in_flight.is_some() {
+            return;
+        }
+        let Some(mut cap) = self.capturer.take() else {
+            return;
         };
-        let frame = match cap.capture_frame() {
-            Ok(f) => f,
+        let sent_initial = self.sent_initial_frame;
+        let gen = self.capture_gen;
+        self.in_flight = Some(tokio::task::spawn_blocking(move || {
+            let encoded = match cap.capture_frame() {
+                Ok(frame) => {
+                    if frame.tiles.is_empty() && sent_initial {
+                        Ok(None)
+                    } else {
+                        encode_tile_frame(&frame)
+                            .context("encode captured TileFrame")
+                            .and_then(|bytes| {
+                                if bytes.first().copied() != Some(IPC_TAG_TILE_FRAME) {
+                                    bail!("encoded frame missing tile tag");
+                                }
+                                Ok(Some(bytes))
+                            })
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            CaptureOutcome {
+                gen,
+                capturer: cap,
+                encoded,
+            }
+        }));
+    }
+
+    async fn finish_capture(
+        &mut self,
+        outcome: CaptureOutcome,
+        ctrl_tx: &mpsc::Sender<Vec<u8>>,
+        frame_tx: &mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        if !self.capturing || outcome.gen != self.capture_gen {
+            // Stop/restart/monitor change occurred while capture was in flight; drop stale result.
+            return Ok(());
+        }
+        let mut cap = outcome.capturer;
+        cap.set_quality(self.quality);
+        if self.capturer.is_none() {
+            self.capturer = Some(cap);
+        }
+
+        match outcome.encoded {
+            Ok(Some(bytes)) => {
+                // Drop stale frames under backpressure instead of stalling commands/control.
+                let _ = frame_tx.try_send(bytes);
+                self.sent_initial_frame = true;
+            }
+            Ok(None) => {}
             Err(err) => {
-                let _ = send_event(
-                    pipe,
+                let _ = send_ctrl_event(
+                    ctrl_tx,
                     &HelperEvent::Error {
                         message: format!("capture failed: {err:#}"),
                     },
                 )
                 .await;
-                return Ok(());
+                self.check_desktop_switch(ctrl_tx).await?;
             }
-        };
-        if frame.tiles.is_empty() && self.sent_initial_frame {
-            return Ok(());
         }
-        let encoded = encode_tile_frame(&frame).context("encode captured TileFrame")?;
-        if encoded.first().copied() != Some(IPC_TAG_TILE_FRAME) {
-            bail!("encoded frame missing tile tag");
-        }
-        write_ipc_frame(pipe, &encoded).await?;
-        self.sent_initial_frame = true;
         Ok(())
     }
 }
 
 async fn run_pipe_client(pipe_name: &str) -> Result<()> {
-    let mut pipe = connect_pipe_with_retry(pipe_name, CONNECT_TIMEOUT).await?;
-    let monitors = enumerate_monitors().unwrap_or_default();
-    let mut state = HelperState::new(monitors);
+    let pipe = connect_pipe_with_retry(pipe_name, CONNECT_TIMEOUT).await?;
+    let (mut reader, mut writer) = tokio::io::split(pipe);
 
-    send_event(
-        &mut pipe,
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<HelperCommand>(CMD_CHANNEL_CAP);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(CTRL_CHANNEL_CAP);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(FRAME_CHANNEL_CAP);
+
+    let reader_task = tokio::spawn(async move {
+        let mut frame_reader = IpcFrameReader::new();
+        loop {
+            let payload = match frame_reader.read_frame(&mut reader).await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let Ok(cmd) = decode_command(&payload) else {
+                break;
+            };
+            if cmd_tx.send(cmd).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let writer_task = tokio::spawn(async move {
+        loop {
+            // Prioritize control events over video frames so acks and desktop switches never starve.
+            let next = tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => match ctrl {
+                    Some(p) => Some(p),
+                    None => break,
+                },
+                frame = frame_rx.recv() => match frame {
+                    Some(p) => Some(p),
+                    None => {
+                        match ctrl_rx.recv().await {
+                            Some(p) => Some(p),
+                            None => break,
+                        }
+                    }
+                },
+            };
+            let Some(payload) = next else { break };
+            if write_ipc_frame(&mut writer, &payload).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let monitors = enumerate_monitors().unwrap_or_default();
+    let current_desktop = detect_thread_desktop_name().unwrap_or("Default");
+    let mut state = HelperState::new(monitors, current_desktop);
+
+    send_ctrl_event(
+        &ctrl_tx,
         &HelperEvent::Monitors {
             monitors: state.monitors.iter().copied().map(MonitorInfo::from).collect(),
         },
     )
     .await?;
 
-    let mut frame_reader = IpcFrameReader::new();
+    let mut desktop_poll_idle = tokio::time::interval(DESKTOP_POLL_IDLE);
+    desktop_poll_idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut desktop_poll_active = tokio::time::interval(DESKTOP_POLL_ACTIVE);
+    desktop_poll_active.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         if !state.is_capturing() {
-            // Wait directly on pipe reads when idle so capture CPU remains 0%.
-            let payload = match frame_reader.read_frame(&mut pipe).await {
-                Ok(p) => p,
-                Err(_) => break,
-            };
-            let cmd = decode_command(&payload)?;
-            if state.handle_command(&mut pipe, cmd).await? {
-                break;
+            tokio::select! {
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else { break };
+                    if state.handle_command(&ctrl_tx, cmd).await? {
+                        break;
+                    }
+                }
+                _ = desktop_poll_idle.tick() => {
+                    if state.check_desktop_switch(&ctrl_tx).await.is_err() {
+                        break;
+                    }
+                }
+                Some(join_res) = async {
+                    match state.in_flight.as_mut() {
+                        Some(handle) => Some(handle.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    state.in_flight = None;
+                    let _ = join_res;
+                }
             }
             continue;
         }
 
         let ticker = state.ticker.as_mut().expect("ticker active while capturing");
         tokio::select! {
-            res = frame_reader.read_frame(&mut pipe) => {
-                let payload = match res {
-                    Ok(p) => p,
-                    Err(_) => {
-                        state.stop_capture();
-                        break;
-                    }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    state.stop_capture();
+                    break;
                 };
-                let cmd = decode_command(&payload)?;
-                if state.handle_command(&mut pipe, cmd).await? {
+                if state.handle_command(&ctrl_tx, cmd).await? {
                     break;
                 }
             }
             _ = ticker.tick() => {
-                if state.capture_and_send(&mut pipe).await.is_err() {
+                state.spawn_capture_if_ready();
+            }
+            _ = desktop_poll_active.tick() => {
+                if state.check_desktop_switch(&ctrl_tx).await.is_err() {
                     state.stop_capture();
                     break;
+                }
+            }
+            Some(join_res) = async {
+                match state.in_flight.as_mut() {
+                    Some(handle) => Some(handle.await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                state.in_flight = None;
+                if let Ok(outcome) = join_res {
+                    if state.finish_capture(outcome, &ctrl_tx, &frame_tx).await.is_err() {
+                        state.stop_capture();
+                        break;
+                    }
                 }
             }
         }
     }
 
+    drop(ctrl_tx);
+    drop(frame_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(250), writer_task).await;
+    reader_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::io::ReadBuf;
+
+    struct OneByteReader {
+        data: Vec<u8>,
+        pos: usize,
+        yield_every_byte: bool,
+        should_yield: bool,
+    }
+
+    impl OneByteReader {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                pos: 0,
+                yield_every_byte: true,
+                should_yield: false,
+            }
+        }
+    }
+
+    impl AsyncRead for OneByteReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.yield_every_byte && self.should_yield {
+                self.should_yield = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.pos >= self.data.len() {
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&self.data[self.pos..self.pos + 1]);
+            self.pos += 1;
+            if self.yield_every_byte {
+                self.should_yield = true;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn normalize_desktop_name_maps_default_and_winlogon() {
+        assert_eq!(normalize_desktop_name("Winlogon"), Some("Winlogon"));
+        assert_eq!(normalize_desktop_name("winlogon"), Some("Winlogon"));
+        assert_eq!(normalize_desktop_name("Default"), Some("Default"));
+        assert_eq!(normalize_desktop_name("default"), Some("Default"));
+        assert_eq!(normalize_desktop_name("Screen-saver"), None);
+    }
+
+    #[tokio::test]
+    async fn ipc_frame_reader_handles_fragmented_reads_and_select_cancellation() {
+        let payload1 = b"hello-split-frame".to_vec();
+        let payload2 = b"second-frame".to_vec();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(payload1.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&payload1);
+        wire.extend_from_slice(&(payload2.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&payload2);
+
+        let mut reader = OneByteReader::new(wire);
+        let mut frame_reader = IpcFrameReader::new();
+
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            tokio::select! {
+                _ = tokio::task::yield_now() => {
+                    // Repeatedly cancel read_frame mid-header and mid-body.
+                }
+                res = frame_reader.read_frame(&mut reader) => {
+                    got.push(res.unwrap());
+                }
+            }
+        }
+        assert_eq!(got, vec![payload1, payload2]);
+
+        // Zero-length rejected.
+        let mut zero_reader = OneByteReader::new(0u32.to_le_bytes().to_vec());
+        let mut fr_zero = IpcFrameReader::new();
+        let err = fr_zero.read_frame(&mut zero_reader).await.unwrap_err();
+        assert!(err.to_string().contains("empty"), "unexpected: {err:#}");
+
+        // Oversized (> 8 MiB) rejected before allocation.
+        let mut big_reader =
+            OneByteReader::new(((MAX_IPC_FRAME_SIZE + 1) as u32).to_le_bytes().to_vec());
+        let mut fr_big = IpcFrameReader::new();
+        let err = fr_big.read_frame(&mut big_reader).await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "unexpected: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inject_input_is_gated_to_active_remote_control_mode() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(8);
+        let monitors = vec![MonitorRect {
+            id: 0,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        let mut state = HelperState::new(monitors, "Default");
+
+        // 1. Idle mode rejects input.
+        let noop_wheel = RemoteInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 0,
+        };
+        state
+            .handle_command(&ctrl_tx, HelperCommand::InjectInput(noop_wheel))
+            .await
+            .unwrap();
+        let ev: HelperEvent = serde_json::from_slice(&ctrl_rx.recv().await.unwrap()[1..]).unwrap();
+        assert!(matches!(ev, HelperEvent::Error { message } if message.contains("RemoteControl")));
+
+        // 2. Active LiveView mode rejects input.
+        state.capturing = true;
+        state.mode = RemoteMode::LiveView;
+        state
+            .handle_command(&ctrl_tx, HelperCommand::InjectInput(noop_wheel))
+            .await
+            .unwrap();
+        let ev: HelperEvent = serde_json::from_slice(&ctrl_rx.recv().await.unwrap()[1..]).unwrap();
+        assert!(matches!(ev, HelperEvent::Error { message } if message.contains("RemoteControl")));
+
+        // 3. Active RemoteControl refuses Ctrl+Alt+Del (must use SendSAS).
+        state.mode = RemoteMode::RemoteControl;
+        state
+            .handle_command(
+                &ctrl_tx,
+                HelperCommand::InjectInput(RemoteInputEvent::SpecialKey(SpecialKey::CtrlAltDel)),
+            )
+            .await
+            .unwrap();
+        let ev: HelperEvent = serde_json::from_slice(&ctrl_rx.recv().await.unwrap()[1..]).unwrap();
+        assert!(matches!(ev, HelperEvent::Error { message } if message.contains("SendSAS")));
+
+        // 4. Active RemoteControl permits zero-delta wheel (no OS input side effects).
+        state
+            .handle_command(&ctrl_tx, HelperCommand::InjectInput(noop_wheel))
+            .await
+            .unwrap();
+        assert!(ctrl_rx.try_recv().is_err(), "expected no error in RemoteControl");
+    }
 }

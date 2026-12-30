@@ -2,18 +2,19 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use windows::core::{PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, LocalFree, BOOL, HANDLE, HLOCAL, HMODULE,
-};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, LocalFree, BOOL, HANDLE, HLOCAL, HMODULE};
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityIdentification,
@@ -23,10 +24,9 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
-use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
-    DESKTOP_READOBJECTS, HDESK, UOI_NAME,
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
@@ -51,6 +51,9 @@ const STILL_ACTIVE_CODE: u32 = 259;
 const MAXIMUM_ALLOWED_MASK: u32 = 0x0200_0000;
 const HELPER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const HELPER_SEND_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+const HELPER_IO_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const CMD_CHANNEL_CAP: usize = 64;
+const EVENT_CHANNEL_CAP: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorInfo {
@@ -90,6 +93,7 @@ pub enum HelperEvent {
     TileFrame(Vec<u8>),
     Monitors { monitors: Vec<MonitorInfo> },
     CaptureStopped { reason: String },
+    DesktopSwitched { desktop: String },
     Pong,
     Error { message: String },
 }
@@ -104,6 +108,13 @@ pub enum BridgeMode {
 /// `LocalSystem` (`SY`) and `Builtin Administrators` (`BA`).
 pub fn build_pipe_security_sddl() -> &'static str {
     PIPE_SECURITY_SDDL
+}
+
+/// Returns an SDDL restricting the `--console` dev pipe to the current user
+/// SID, `LocalSystem` (`SY`), and `Builtin Administrators` (`BA`).
+pub fn build_console_dev_pipe_sddl() -> Result<String> {
+    let sid = current_process_user_sid()?;
+    Ok(format!("D:(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"))
 }
 
 /// Dynamically loads `sas.dll` and invokes `SendSAS(FALSE)` to trigger the
@@ -190,6 +201,72 @@ pub fn decode_helper_event(payload: &[u8]) -> Result<HelperEvent> {
     }
 }
 
+/// Cancel-safe incremental length-prefixed IPC frame reader.
+pub struct IpcFrameReader {
+    header: [u8; 4],
+    header_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+    body_len: usize,
+}
+
+impl Default for IpcFrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IpcFrameReader {
+    pub fn new() -> Self {
+        Self {
+            header: [0u8; 4],
+            header_read: 0,
+            body: Vec::new(),
+            body_read: 0,
+            body_len: 0,
+        }
+    }
+
+    pub async fn read_frame<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<Vec<u8>> {
+        while self.header_read < 4 {
+            let n = reader
+                .read(&mut self.header[self.header_read..])
+                .await
+                .context("read IPC frame length")?;
+            if n == 0 {
+                bail!("IPC pipe closed");
+            }
+            self.header_read += n;
+        }
+
+        if self.body_len == 0 {
+            let len = u32::from_le_bytes(self.header) as usize;
+            // Validate frame bounds strictly before allocation to prevent OOM.
+            validate_frame_len(len)?;
+            self.body = vec![0u8; len];
+            self.body_len = len;
+            self.body_read = 0;
+        }
+
+        while self.body_read < self.body_len {
+            let n = reader
+                .read(&mut self.body[self.body_read..])
+                .await
+                .context("read IPC frame payload")?;
+            if n == 0 {
+                bail!("IPC pipe closed mid-frame");
+            }
+            self.body_read += n;
+        }
+
+        let payload = std::mem::take(&mut self.body);
+        self.header_read = 0;
+        self.body_read = 0;
+        self.body_len = 0;
+        Ok(payload)
+    }
+}
+
 pub async fn write_ipc_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
     validate_frame_len(payload.len())?;
     let len = u32::try_from(payload.len()).context("IPC frame length exceeds u32")?;
@@ -237,35 +314,63 @@ pub fn create_secured_pipe_server(pipe_name: &str, use_system_acl: bool) -> Resu
     let mut opts = ServerOptions::new();
     opts.first_pipe_instance(true).reject_remote_clients(true);
 
-    if use_system_acl {
-        let sd = parse_sddl_security_descriptor(build_pipe_security_sddl())?;
-        let mut sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0 .0,
-            bInheritHandle: BOOL(0),
-        };
-        let server = unsafe {
-            opts.create_with_security_attributes_raw(pipe_name, &mut sa as *mut _ as *mut c_void)
-        }
-        .with_context(|| format!("create ACL Named Pipe server '{pipe_name}'"))?;
-        Ok(server)
+    let sddl = if use_system_acl {
+        build_pipe_security_sddl().to_string()
     } else {
-        opts.create(pipe_name)
-            .with_context(|| format!("create dev Named Pipe server '{pipe_name}'"))
+        build_console_dev_pipe_sddl()?
+    };
+    let sd = parse_sddl_security_descriptor(&sddl)?;
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0 .0,
+        bInheritHandle: BOOL(0),
+    };
+    let server = unsafe {
+        opts.create_with_security_attributes_raw(pipe_name, &mut sa as *mut _ as *mut c_void)
     }
+    .with_context(|| format!("create ACL Named Pipe server '{pipe_name}'"))?;
+    Ok(server)
 }
 
 pub fn is_running_as_system() -> bool {
+    let Some(buf) = query_current_token_user() else {
+        return false;
+    };
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    unsafe { IsWellKnownSid(token_user.User.Sid, WinLocalSystemSid) }.as_bool()
+}
+
+fn current_process_user_sid() -> Result<String> {
+    let buf = query_current_token_user().context("query current process token user SID")?;
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_pwstr = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }
+        .context("ConvertSidToStringSidW failed")?;
+    let _guard = LocalFreeGuard(sid_pwstr.0 as *mut c_void);
+    if sid_pwstr.0.is_null() {
+        bail!("ConvertSidToStringSidW returned null pointer");
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *sid_pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_pwstr.0, len);
+        Ok(String::from_utf16_lossy(slice))
+    }
+}
+
+fn query_current_token_user() -> Option<Vec<u64>> {
     let mut token = HANDLE::default();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
+        return None;
     }
     let token = HandleGuard(token);
 
     let mut needed = 0u32;
     let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
     if needed == 0 {
-        return false;
+        return None;
     }
 
     // Allocate in u64 units so the buffer satisfies TOKEN_USER alignment.
@@ -281,11 +386,9 @@ pub fn is_running_as_system() -> bool {
         )
     };
     if ok.is_err() {
-        return false;
+        return None;
     }
-
-    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    unsafe { IsWellKnownSid(token_user.User.Sid, WinLocalSystemSid) }.as_bool()
+    Some(buf)
 }
 
 pub fn active_console_session_id() -> Result<u32> {
@@ -296,40 +399,117 @@ pub fn active_console_session_id() -> Result<u32> {
     Ok(session_id)
 }
 
-pub fn detect_input_desktop_name() -> Result<String> {
-    let hdesk = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }
-        .context("OpenInputDesktop failed")?;
-    let _guard = DesktopGuard(hdesk);
-
-    let mut needed = 0u32;
-    let _ = unsafe {
-        GetUserObjectInformationW(HANDLE(hdesk.0), UOI_NAME, None, 0, Some(&mut needed))
-    };
-    if needed == 0 {
-        bail!("GetUserObjectInformationW(UOI_NAME) returned empty size");
-    }
-
-    let units = (needed as usize).div_ceil(size_of::<u16>());
-    let mut wide = vec![0u16; units];
-    unsafe {
-        GetUserObjectInformationW(
-            HANDLE(hdesk.0),
-            UOI_NAME,
-            Some(wide.as_mut_ptr() as *mut c_void),
-            (wide.len() * size_of::<u16>()) as u32,
-            Some(&mut needed),
+/// Queries whether the given console session is locked via
+/// `WTSQuerySessionInformationW(WTSSessionInfoEx)`.
+/// Works reliably from Session 0 (`LocalSystem`).
+pub fn query_session_locked(session_id: u32) -> Option<bool> {
+    let mut buf: PWSTR = PWSTR::null();
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut bytes_returned,
         )
+    };
+    if ok.is_err() || buf.0.is_null() {
+        return None;
     }
-    .context("GetUserObjectInformationW(UOI_NAME) failed")?;
+    let _guard = WtsMemoryGuard(buf.0 as *mut c_void);
 
-    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-    Ok(String::from_utf16_lossy(&wide[..end]))
+    if (bytes_returned as usize) < size_of::<WTSINFOEXW>() {
+        return None;
+    }
+    let info = unsafe { &*(buf.0 as *const WTSINFOEXW) };
+    if info.Level != 1 {
+        return None;
+    }
+    let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags } as u32;
+    match flags {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
+    }
 }
 
-fn resolve_target_desktop() -> String {
-    match detect_input_desktop_name() {
-        Ok(name) if name.eq_ignore_ascii_case("Winlogon") => "Winlogon".to_string(),
-        Ok(_) | Err(_) => "Default".to_string(),
+/// Decides which interactive desktop (`"Default"` vs `"Winlogon"`) the helper
+/// should run on by combining Session 0 `WTSSessionInfoEx` lock state with the
+/// desktop transition reported by the console `xentinel-helper`.
+pub fn resolve_desktop_for_session_state(
+    session_locked: Option<bool>,
+    reported_desktop: Option<&str>,
+) -> &'static str {
+    if session_locked == Some(true) {
+        return "Winlogon";
+    }
+    if reported_desktop.is_some_and(|d| d.eq_ignore_ascii_case("Winlogon")) {
+        return "Winlogon";
+    }
+    "Default"
+}
+
+struct PipeIo {
+    cmd_tx: Option<mpsc::Sender<Vec<u8>>>,
+    event_rx: mpsc::Receiver<HelperEvent>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+fn spawn_pipe_io_tasks<S>(stream: S, reported_desktop: Arc<Mutex<Option<String>>>) -> PipeIo
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Vec<u8>>(CMD_CHANNEL_CAP);
+    let (event_tx, event_rx) = mpsc::channel::<HelperEvent>(EVENT_CHANNEL_CAP);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(payload) = cmd_rx.recv().await {
+            if write_ipc_frame(&mut writer, &payload).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let reader_task = tokio::spawn(async move {
+        let mut frame_reader = IpcFrameReader::new();
+        loop {
+            let payload = match frame_reader.read_frame(&mut reader).await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let ev = match decode_helper_event(&payload) {
+                Ok(ev) => ev,
+                Err(err) => HelperEvent::Error {
+                    message: format!("invalid helper event: {err:#}"),
+                },
+            };
+            if let HelperEvent::DesktopSwitched { ref desktop } = ev {
+                if let Ok(mut slot) = reported_desktop.lock() {
+                    *slot = Some(desktop.clone());
+                }
+            }
+            match ev {
+                // Drop stale frames under backpressure so reader never deadlocks the pipe.
+                HelperEvent::TileFrame(_) => {
+                    let _ = event_tx.try_send(ev);
+                }
+                control => {
+                    if event_tx.send(control).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    PipeIo {
+        cmd_tx: Some(cmd_tx),
+        event_rx,
+        reader_task,
+        writer_task,
     }
 }
 
@@ -337,10 +517,12 @@ pub struct HelperBridge {
     pipe_name: String,
     mode: BridgeMode,
     helper_exe: PathBuf,
-    pipe: Option<NamedPipeServer>,
+    io: Option<PipeIo>,
     child: Option<HelperProcess>,
     active_session_id: Option<u32>,
     active_desktop: Option<String>,
+    last_session_locked: Option<bool>,
+    reported_desktop: Arc<Mutex<Option<String>>>,
 }
 
 impl HelperBridge {
@@ -349,10 +531,12 @@ impl HelperBridge {
             pipe_name: pipe_name.into(),
             mode,
             helper_exe,
-            pipe: None,
+            io: None,
             child: None,
             active_session_id: None,
             active_desktop: None,
+            last_session_locked: None,
+            reported_desktop: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -384,8 +568,14 @@ impl HelperBridge {
         self.active_desktop.as_deref()
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.io
+            .as_ref()
+            .is_some_and(|io| !io.reader_task.is_finished() && !io.writer_task.is_finished())
+    }
+
     pub async fn start_and_connect(&mut self, timeout: Duration) -> Result<()> {
-        if self.pipe.is_some() || self.child.is_some() {
+        if self.io.is_some() || self.child.is_some() {
             self.shutdown().await;
         }
         if !self.helper_exe.is_file() {
@@ -396,33 +586,45 @@ impl HelperBridge {
         let use_system_acl = matches!(self.mode, BridgeMode::SystemService);
         let server = create_secured_pipe_server(&self.pipe_name, use_system_acl)?;
 
-        let (child, session_id, desktop) = match self.mode {
+        let (child, session_id, desktop, locked) = match self.mode {
             BridgeMode::ConsoleDev => {
                 let child = spawn_helper_console(&self.helper_exe, &self.pipe_name)?;
-                (child, None, None)
+                (child, None, None, None)
             }
             BridgeMode::SystemService => {
                 let session_id = active_console_session_id()?;
-                let desktop = resolve_target_desktop();
+                let locked = query_session_locked(session_id);
+                let reported = self
+                    .reported_desktop
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let desktop = resolve_desktop_for_session_state(locked, reported.as_deref())
+                    .to_string();
                 let child = spawn_helper_in_active_session(
                     &self.helper_exe,
                     &self.pipe_name,
                     session_id,
                     &desktop,
                 )?;
-                (child, Some(session_id), Some(desktop))
+                if let Ok(mut slot) = self.reported_desktop.lock() {
+                    *slot = Some(desktop.clone());
+                }
+                (child, Some(session_id), Some(desktop), locked)
             }
         };
 
         self.child = Some(child);
-        self.pipe = Some(server);
         self.active_session_id = session_id;
         self.active_desktop = desktop;
+        self.last_session_locked = locked;
 
-        let pipe = self.pipe.as_mut().expect("pipe just initialized");
-        let connect_res = tokio::time::timeout(timeout, pipe.connect()).await;
+        let connect_res = tokio::time::timeout(timeout, server.connect()).await;
         match connect_res {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                self.io = Some(spawn_pipe_io_tasks(server, Arc::clone(&self.reported_desktop)));
+                Ok(())
+            }
             Ok(Err(err)) => {
                 self.cleanup_immediate();
                 Err(err).context("Named Pipe server connect failed")
@@ -444,38 +646,54 @@ impl HelperBridge {
         ) {
             return send_sas();
         }
-        let pipe = self
-            .pipe
-            .as_mut()
-            .context("HelperBridge is not connected")?;
+        let tx = self
+            .io
+            .as_ref()
+            .and_then(|io| io.cmd_tx.as_ref())
+            .context("HelperBridge is not connected")?
+            .clone();
         let payload = encode_helper_command(cmd)?;
-        write_ipc_frame(pipe, &payload).await
+        tx.send(payload)
+            .await
+            .map_err(|_| anyhow::anyhow!("HelperBridge command channel closed"))
     }
 
+    /// Receives the next event from the helper. Cancel-safe inside `tokio::select!`.
     pub async fn recv_event(&mut self) -> Result<HelperEvent> {
-        let pipe = self
-            .pipe
-            .as_mut()
-            .context("HelperBridge is not connected")?;
-        let payload = read_ipc_frame(pipe).await?;
-        decode_helper_event(&payload)
+        let io = self.io.as_mut().context("HelperBridge is not connected")?;
+        io.event_rx
+            .recv()
+            .await
+            .context("HelperBridge event channel closed")
     }
 
-    /// In `SystemService` mode, detects console session or `Winlogon`/`Default`
-    /// desktop transitions and restarts the helper inside the active desktop.
+    /// In `SystemService` mode, checks active console session, `WTSSessionInfoEx`
+    /// lock state, and helper-reported desktop switches, respawning the helper on
+    /// `winsta0\Default` or `winsta0\Winlogon` as needed.
     /// Returns `Ok(true)` if the helper was respawned.
     pub async fn ensure_active_desktop(&mut self, connect_timeout: Duration) -> Result<bool> {
         if self.mode != BridgeMode::SystemService {
             return Ok(false);
         }
         let session_id = active_console_session_id()?;
-        let desktop = resolve_target_desktop();
+        let locked = query_session_locked(session_id);
+
+        // When a session unlocks, clear any sticky Winlogon hint from before unlock.
+        if self.last_session_locked == Some(true) && locked == Some(false) {
+            if let Ok(mut slot) = self.reported_desktop.lock() {
+                *slot = None;
+            }
+        }
+        self.last_session_locked = locked;
+
+        let reported = self.reported_desktop.lock().ok().and_then(|g| g.clone());
+        let target_desktop = resolve_desktop_for_session_state(locked, reported.as_deref());
         let helper_alive = self.child.as_mut().is_some_and(|c| c.is_running());
 
         if helper_alive
-            && self.pipe.is_some()
+            && self.is_connected()
             && self.active_session_id == Some(session_id)
-            && self.active_desktop.as_deref() == Some(desktop.as_str())
+            && self.active_desktop.as_deref() == Some(target_desktop)
         {
             return Ok(false);
         }
@@ -486,17 +704,23 @@ impl HelperBridge {
     }
 
     pub async fn shutdown(&mut self) {
-        if let Some(pipe) = self.pipe.as_mut() {
-            if let Ok(payload) = encode_helper_command(&HelperCommand::Shutdown) {
-                let _ = tokio::time::timeout(
-                    HELPER_SEND_SHUTDOWN_TIMEOUT,
-                    write_ipc_frame(pipe, &payload),
-                )
-                .await;
+        if let Some(mut io) = self.io.take() {
+            if let Some(cmd_tx) = io.cmd_tx.take() {
+                if let Ok(payload) = encode_helper_command(&HelperCommand::Shutdown) {
+                    let _ = tokio::time::timeout(
+                        HELPER_SEND_SHUTDOWN_TIMEOUT,
+                        cmd_tx.send(payload),
+                    )
+                    .await;
+                }
+                // Drop cmd_tx so the writer task flushes Shutdown and exits cleanly.
+                drop(cmd_tx);
             }
+            let _ = tokio::time::timeout(HELPER_IO_JOIN_TIMEOUT, &mut io.writer_task).await;
+            io.writer_task.abort();
+            io.reader_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(100), &mut io.reader_task).await;
         }
-        // Drop pipe handle so the helper also observes EOF if it missed Shutdown.
-        self.pipe = None;
 
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + HELPER_SHUTDOWN_GRACE;
@@ -512,7 +736,10 @@ impl HelperBridge {
     }
 
     fn cleanup_immediate(&mut self) {
-        self.pipe = None;
+        if let Some(io) = self.io.take() {
+            io.writer_task.abort();
+            io.reader_task.abort();
+        }
         if let Some(mut child) = self.child.take() {
             child.force_kill();
         }
@@ -702,6 +929,30 @@ impl Drop for SecurityDescriptorGuard {
     }
 }
 
+struct LocalFreeGuard(*mut c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.0));
+            }
+        }
+    }
+}
+
+struct WtsMemoryGuard(*mut c_void);
+
+impl Drop for WtsMemoryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WTSFreeMemory(self.0);
+            }
+        }
+    }
+}
+
 struct HandleGuard(HANDLE);
 
 impl Drop for HandleGuard {
@@ -709,18 +960,6 @@ impl Drop for HandleGuard {
         if !self.0.is_invalid() && !self.0 .0.is_null() {
             unsafe {
                 let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct DesktopGuard(HDESK);
-
-impl Drop for DesktopGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0 .0.is_null() {
-            unsafe {
-                let _ = CloseDesktop(self.0);
             }
         }
     }
@@ -772,6 +1011,43 @@ mod tests {
     }
 
     #[test]
+    fn console_dev_pipe_sddl_restricts_access_to_current_user_system_and_admins() {
+        let sddl = build_console_dev_pipe_sddl().expect("build console dev SDDL");
+        assert!(sddl.starts_with("D:"), "unexpected SDDL: {sddl}");
+        assert!(sddl.contains("S-1-5-"), "missing user SID: {sddl}");
+        assert!(sddl.contains("SY"));
+        assert!(sddl.contains("BA"));
+        assert!(!sddl.contains("WD"));
+        assert!(!sddl.contains("AU"));
+        assert!(!sddl.contains("BU"));
+        let sd = parse_sddl_security_descriptor(&sddl).expect("parse console dev SDDL");
+        assert!(!sd.0 .0.is_null());
+    }
+
+    #[test]
+    fn desktop_transition_resolution_combines_lock_state_and_helper_report() {
+        assert_eq!(resolve_desktop_for_session_state(Some(true), None), "Winlogon");
+        assert_eq!(
+            resolve_desktop_for_session_state(Some(true), Some("Default")),
+            "Winlogon"
+        );
+        // Unlocked session with UAC prompt reported by helper -> Winlogon
+        assert_eq!(
+            resolve_desktop_for_session_state(Some(false), Some("Winlogon")),
+            "Winlogon"
+        );
+        assert_eq!(
+            resolve_desktop_for_session_state(Some(false), Some("winlogon")),
+            "Winlogon"
+        );
+        assert_eq!(
+            resolve_desktop_for_session_state(Some(false), Some("Default")),
+            "Default"
+        );
+        assert_eq!(resolve_desktop_for_session_state(None, None), "Default");
+    }
+
+    #[test]
     fn helper_command_and_event_tag_routing_matches_protocol() {
         let move_cmd = HelperCommand::InjectInput(RemoteInputEvent::MouseMove {
             norm_x: 1000,
@@ -790,6 +1066,13 @@ mod tests {
         let encoded_start = encode_helper_command(&start_cmd).unwrap();
         assert_eq!(encoded_start[0], IPC_TAG_CONTROL);
         assert_eq!(decode_helper_command(&encoded_start).unwrap(), start_cmd);
+
+        let switch_ev = HelperEvent::DesktopSwitched {
+            desktop: "Winlogon".into(),
+        };
+        let encoded_switch = encode_helper_event(&switch_ev).unwrap();
+        assert_eq!(encoded_switch[0], IPC_TAG_CONTROL);
+        assert_eq!(decode_helper_event(&encoded_switch).unwrap(), switch_ev);
 
         let raw_tile = encode_tile_frame(&TileFrame {
             seq: 1,
@@ -925,6 +1208,130 @@ mod tests {
         );
 
         client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bidirectional_pipe_traffic_and_cancel_safe_recv_do_not_deadlock() {
+        let pipe = format!(r"\\.\pipe\xentinel-duplex-{}", uuid::Uuid::new_v4());
+        let server = create_secured_pipe_server(&pipe, false).expect("create pipe server");
+
+        let large_frame_count = 8usize;
+        let burst_cmds = 40usize;
+        let client_pipe = pipe.clone();
+
+        let client_task = tokio::spawn(async move {
+            let client = ClientOptions::new()
+                .open(&client_pipe)
+                .expect("open pipe client");
+            let (mut r, mut w) = tokio::io::split(client);
+
+            let writer = tokio::spawn(async move {
+                for seq in 0..large_frame_count {
+                    let tile = TileFrame {
+                        seq: seq as u64,
+                        monitor_id: 0,
+                        screen_w: 1920,
+                        screen_h: 1080,
+                        encoding: TileEncoding::Jpeg,
+                        tiles: vec![DirtyTile {
+                            x: 0,
+                            y: 0,
+                            w: 64,
+                            h: 64,
+                            // Exceeds the 64 KiB Named Pipe kernel buffer per frame.
+                            data: vec![0xAB; 256 * 1024],
+                        }],
+                    };
+                    let encoded = encode_tile_frame(&tile).unwrap();
+                    write_ipc_frame(&mut w, &encoded).await.unwrap();
+                }
+                let switched = encode_helper_event(&HelperEvent::DesktopSwitched {
+                    desktop: "Winlogon".into(),
+                })
+                .unwrap();
+                write_ipc_frame(&mut w, &switched).await.unwrap();
+                let pong = encode_helper_event(&HelperEvent::Pong).unwrap();
+                write_ipc_frame(&mut w, &pong).await.unwrap();
+            });
+
+            let reader = tokio::spawn(async move {
+                let mut fr = IpcFrameReader::new();
+                for i in 0..burst_cmds {
+                    let raw = fr.read_frame(&mut r).await.unwrap();
+                    assert_eq!(
+                        decode_helper_command(&raw).unwrap(),
+                        HelperCommand::InjectInput(RemoteInputEvent::MouseMove {
+                            norm_x: i as u16,
+                            norm_y: (i * 2) as u16,
+                            monitor_id: 0,
+                        })
+                    );
+                }
+            });
+
+            writer.await.unwrap();
+            reader.await.unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), server.connect())
+            .await
+            .expect("connect timeout")
+            .expect("server connect");
+
+        let reported = Arc::new(Mutex::new(None));
+        let mut io = spawn_pipe_io_tasks(server, Arc::clone(&reported));
+        let cmd_tx = io.cmd_tx.take().unwrap();
+
+        let sender = tokio::spawn(async move {
+            for i in 0..burst_cmds {
+                let cmd = encode_helper_command(&HelperCommand::InjectInput(
+                    RemoteInputEvent::MouseMove {
+                        norm_x: i as u16,
+                        norm_y: (i * 2) as u16,
+                        monitor_id: 0,
+                    },
+                ))
+                .unwrap();
+                cmd_tx.send(cmd).await.unwrap();
+            }
+            drop(cmd_tx);
+        });
+
+        // Prove event_rx.recv() is cancel-safe across tokio::select! timeouts.
+        let mut saw_switched = false;
+        let mut saw_pong = false;
+        let mut frames_seen = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(saw_switched && saw_pong) {
+            assert!(tokio::time::Instant::now() < deadline, "duplex test timed out");
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                    // Intentionally cancel event_rx.recv() repeatedly.
+                }
+                ev = io.event_rx.recv() => {
+                    match ev.expect("event channel unexpectedly closed") {
+                        HelperEvent::TileFrame(raw) => {
+                            let decoded = decode_tile_frame(&raw).unwrap();
+                            assert_eq!(decoded.tiles[0].data.len(), 256 * 1024);
+                            frames_seen += 1;
+                        }
+                        HelperEvent::DesktopSwitched { desktop } => {
+                            assert_eq!(desktop, "Winlogon");
+                            saw_switched = true;
+                        }
+                        HelperEvent::Pong => saw_pong = true,
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+            }
+        }
+        assert!(frames_seen >= 1);
+        assert_eq!(reported.lock().unwrap().as_deref(), Some("Winlogon"));
+
+        sender.await.unwrap();
+        client_task.await.unwrap();
+        io.writer_task.abort();
+        io.reader_task.abort();
     }
 
     #[tokio::test]
