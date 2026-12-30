@@ -7,18 +7,36 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use sysinfo::System;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 use xentinel_protocol::auth::{sign_bytes, SigningKey};
-use xentinel_protocol::messages::{AgentMessage, ServerMessage};
+use xentinel_protocol::frames::{decode_input_event, RemoteInputEvent};
+use xentinel_protocol::messages::{
+    AgentMessage, QualityPreset, RemoteMode, ServerMessage, ShellResult, SpecialKey,
+};
+
+use crate::inventory::{collect_hardware_inventory, current_console_user};
+use crate::session_mgr::{
+    active_console_session_id, query_session_locked, send_sas, HelperBridge, HelperCommand,
+    HelperEvent,
+};
+use crate::shell::run_oneshot_command;
 
 pub const DEFAULT_OFFLINE_QUEUE_MAX_BYTES: usize = 100 * 1024 * 1024;
 pub const BACKOFF_STEPS_SECS: [u64; 5] = [2, 4, 8, 16, 30];
 pub const WS_CLOSE_REVOKED: u16 = 4403;
+pub const INVENTORY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 const DEFAULT_HEARTBEAT_SECS: u64 = 30;
 const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DESKTOP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const OUTBOUND_TEXT_CAP: usize = 128;
+const OUTBOUND_BIN_CAP: usize = 8;
+const INBOUND_CTRL_CAP: usize = 64;
+const INBOUND_BIN_CAP: usize = 64;
 
 #[derive(Debug)]
 struct QueueEntry {
@@ -86,7 +104,6 @@ impl OfflineQueue {
     pub fn push(&mut self, msg: &AgentMessage) -> Result<()> {
         let bytes = serde_json::to_vec(msg).context("serialize offline message")?;
         if bytes.len() > self.max_bytes {
-            // Single message larger than queue cap; drop to uphold strict size limit.
             return Ok(());
         }
 
@@ -164,6 +181,26 @@ pub enum WsSessionExit {
     Shutdown,
 }
 
+#[derive(Debug)]
+pub enum WsControlEvent {
+    Connected,
+    Disconnected,
+    Message(ServerMessage),
+}
+
+pub struct WsMediaChannels {
+    pub outbound_rx: mpsc::Receiver<AgentMessage>,
+    pub outbound_binary_rx: mpsc::Receiver<Vec<u8>>,
+    pub control_tx: mpsc::Sender<WsControlEvent>,
+    pub inbound_binary_tx: mpsc::Sender<Vec<u8>>,
+}
+
+/// Defense-in-depth gate ensuring remote input events and `SendSAS` run only
+/// when an active remote session is explicitly in `RemoteControl` mode.
+pub fn should_inject_input(active_session: Option<Uuid>, mode: RemoteMode) -> bool {
+    active_session.is_some() && mode == RemoteMode::RemoteControl
+}
+
 pub fn backoff_delay(attempt: usize) -> Duration {
     let idx = attempt.min(BACKOFF_STEPS_SECS.len() - 1);
     Duration::from_secs(BACKOFF_STEPS_SECS[idx])
@@ -190,13 +227,335 @@ pub struct WsLoopConfig {
     pub queue_max_bytes: usize,
 }
 
+struct ActiveRemoteSession {
+    session_id: Uuid,
+    mode: RemoteMode,
+    monitor_id: u8,
+    quality: QualityPreset,
+}
+
+/// Runs the full endpoint runtime bridging `xentinel-server` WSS, `HelperBridge`
+/// (DXGI/Winlogon capture + `SendSAS`), one-shot shell execution, and 6h
+/// hardware inventory pushes.
+pub async fn run_agent_runtime(
+    cfg: WsLoopConfig,
+    bridge: &mut HelperBridge,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let (outbound_tx, outbound_rx) = mpsc::channel::<AgentMessage>(OUTBOUND_TEXT_CAP);
+    let (outbound_binary_tx, outbound_binary_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_BIN_CAP);
+    let (control_tx, mut control_rx) = mpsc::channel::<WsControlEvent>(INBOUND_CTRL_CAP);
+    let (inbound_binary_tx, mut inbound_binary_rx) = mpsc::channel::<Vec<u8>>(INBOUND_BIN_CAP);
+
+    let ws_shutdown = shutdown.clone();
+    let ws_task = tokio::spawn(run_ws_loop(
+        cfg,
+        WsMediaChannels {
+            outbound_rx,
+            outbound_binary_rx,
+            control_tx,
+            inbound_binary_tx,
+        },
+        ws_shutdown,
+    ));
+
+    let mut desktop_poll = tokio::time::interval(DESKTOP_POLL_INTERVAL);
+    desktop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut inventory_timer = tokio::time::interval(INVENTORY_INTERVAL);
+    inventory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    inventory_timer.reset();
+
+    let mut active: Option<ActiveRemoteSession> = None;
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = desktop_poll.tick() => {
+                if let Ok(true) = bridge.ensure_active_desktop(HELPER_CONNECT_TIMEOUT).await {
+                    if let Some(ref s) = active {
+                        let _ = bridge
+                            .send_command(&HelperCommand::StartCapture {
+                                monitor_id: s.monitor_id,
+                                mode: s.mode,
+                                quality: s.quality,
+                            })
+                            .await;
+                    }
+                }
+            }
+            _ = inventory_timer.tick() => {
+                spawn_inventory_push(outbound_tx.clone());
+            }
+            maybe_ctrl = control_rx.recv() => {
+                let Some(ev) = maybe_ctrl else {
+                    break;
+                };
+                match ev {
+                    WsControlEvent::Connected => {
+                        inventory_timer.reset();
+                        spawn_inventory_push(outbound_tx.clone());
+                    }
+                    WsControlEvent::Disconnected => {
+                        if active.take().is_some() && bridge.is_connected() {
+                            let _ = bridge.send_command(&HelperCommand::StopCapture).await;
+                        }
+                    }
+                    WsControlEvent::Message(msg) => {
+                        handle_server_message(
+                            msg,
+                            bridge,
+                            &mut active,
+                            &outbound_tx,
+                        )
+                        .await;
+                    }
+                }
+            }
+            maybe_bin = inbound_binary_rx.recv() => {
+                let Some(raw) = maybe_bin else {
+                    break;
+                };
+                let (session_id, mode) = match active.as_ref() {
+                    Some(s) => (Some(s.session_id), s.mode),
+                    None => (None, RemoteMode::LiveView),
+                };
+                if !should_inject_input(session_id, mode) {
+                    continue;
+                }
+                let Ok(input_ev) = decode_input_event(&raw) else {
+                    continue;
+                };
+                if matches!(input_ev, RemoteInputEvent::SpecialKey(SpecialKey::CtrlAltDel)) {
+                    if let Err(err) = send_sas() {
+                        eprintln!("xentinel-service SendSAS failed: {err:#}");
+                        let _ = outbound_tx.try_send(AgentMessage::Error {
+                            code: "send_sas_failed".into(),
+                            message: err.to_string(),
+                        });
+                    }
+                } else if bridge.is_connected() {
+                    let _ = bridge
+                        .send_command(&HelperCommand::InjectInput(input_ev))
+                        .await;
+                }
+            }
+            ev = bridge.recv_event(), if bridge.is_connected() => {
+                match ev {
+                    Ok(HelperEvent::TileFrame(raw)) => {
+                        if active.is_some() {
+                            let _ = outbound_binary_tx.try_send(raw);
+                        }
+                    }
+                    Ok(HelperEvent::CaptureStopped { reason }) => {
+                        if let Some(s) = active.take() {
+                            let _ = outbound_tx.try_send(AgentMessage::CaptureStopped {
+                                session_id: s.session_id,
+                                reason,
+                            });
+                        }
+                    }
+                    Ok(HelperEvent::DesktopSwitched { .. }) => {
+                        if let Ok(true) = bridge.ensure_active_desktop(HELPER_CONNECT_TIMEOUT).await {
+                            if let Some(ref s) = active {
+                                let _ = bridge
+                                    .send_command(&HelperCommand::StartCapture {
+                                        monitor_id: s.monitor_id,
+                                        mode: s.mode,
+                                        quality: s.quality,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Ok(HelperEvent::Error { message }) => {
+                        let _ = outbound_tx.try_send(AgentMessage::Error {
+                            code: "helper_error".into(),
+                            message,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        if let Some(s) = active.take() {
+                            let _ = outbound_tx.try_send(AgentMessage::CaptureStopped {
+                                session_id: s.session_id,
+                                reason: "helper_disconnected".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if active.take().is_some() && bridge.is_connected() {
+        let _ = bridge.send_command(&HelperCommand::StopCapture).await;
+    }
+    bridge.shutdown().await;
+    let _ = ws_task.await;
+    Ok(())
+}
+
+async fn handle_server_message(
+    msg: ServerMessage,
+    bridge: &mut HelperBridge,
+    active: &mut Option<ActiveRemoteSession>,
+    outbound_tx: &mpsc::Sender<AgentMessage>,
+) {
+    match msg {
+        ServerMessage::StartCapture {
+            session_id,
+            mode,
+            quality,
+            monitor_id,
+        } => {
+            if !bridge.is_connected() {
+                if let Err(err) = bridge.start_and_connect(HELPER_CONNECT_TIMEOUT).await {
+                    let _ = outbound_tx.try_send(AgentMessage::Error {
+                        code: "helper_start_failed".into(),
+                        message: err.to_string(),
+                    });
+                    return;
+                }
+            }
+            *active = Some(ActiveRemoteSession {
+                session_id,
+                mode,
+                monitor_id,
+                quality,
+            });
+            if let Err(err) = bridge
+                .send_command(&HelperCommand::StartCapture {
+                    monitor_id,
+                    mode,
+                    quality,
+                })
+                .await
+            {
+                *active = None;
+                let _ = outbound_tx.try_send(AgentMessage::CaptureStopped {
+                    session_id,
+                    reason: format!("start_capture_failed: {err}"),
+                });
+            }
+        }
+        ServerMessage::StopCapture { session_id } => {
+            if active.as_ref().is_some_and(|s| s.session_id == session_id) {
+                *active = None;
+                if bridge.is_connected() {
+                    let _ = bridge.send_command(&HelperCommand::StopCapture).await;
+                }
+            }
+        }
+        ServerMessage::SetRemoteMode { session_id, mode } => {
+            if let Some(s) = active.as_mut().filter(|s| s.session_id == session_id) {
+                s.mode = mode;
+                if bridge.is_connected() {
+                    let _ = bridge
+                        .send_command(&HelperCommand::SetMode { mode })
+                        .await;
+                }
+            }
+        }
+        ServerMessage::SetQuality {
+            session_id,
+            quality,
+        } => {
+            if let Some(s) = active.as_mut().filter(|s| s.session_id == session_id) {
+                s.quality = quality;
+                if bridge.is_connected() {
+                    let _ = bridge
+                        .send_command(&HelperCommand::SetQuality { quality })
+                        .await;
+                }
+            }
+        }
+        ServerMessage::SelectMonitor {
+            session_id,
+            monitor_id,
+        } => {
+            if let Some(s) = active.as_mut().filter(|s| s.session_id == session_id) {
+                s.monitor_id = monitor_id;
+                if bridge.is_connected() {
+                    let _ = bridge
+                        .send_command(&HelperCommand::SetMonitor { monitor_id })
+                        .await;
+                }
+            }
+        }
+        ServerMessage::RunShell {
+            job_id,
+            shell,
+            command,
+            timeout_secs,
+        } => {
+            let tx = outbound_tx.clone();
+            tokio::spawn(async move {
+                let bounded_timeout = u64::from(timeout_secs.clamp(1, 300));
+                let chunk_tx = tx.clone();
+                let result = run_oneshot_command(shell, &command, bounded_timeout, |sc| {
+                    let _ = chunk_tx.try_send(AgentMessage::ShellOutputChunk {
+                        job_id,
+                        is_stderr: sc.is_stderr,
+                        chunk: sc.chunk,
+                    });
+                })
+                .await;
+
+                let payload = match result {
+                    Ok(out) => ShellResult {
+                        job_id,
+                        exit_code: (!out.timed_out).then_some(out.exit_code),
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                        timed_out: out.timed_out,
+                        truncated: out.truncated,
+                        completed_at: Utc::now(),
+                    },
+                    Err(err) => ShellResult {
+                        job_id,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: err.to_string(),
+                        timed_out: false,
+                        truncated: false,
+                        completed_at: Utc::now(),
+                    },
+                };
+                let _ = tx.send(AgentMessage::ShellCompleted(payload)).await;
+            });
+        }
+        ServerMessage::RequestInventory => {
+            spawn_inventory_push(outbound_tx.clone());
+        }
+        ServerMessage::Revoke { .. } => {
+            if active.take().is_some() && bridge.is_connected() {
+                let _ = bridge.send_command(&HelperCommand::StopCapture).await;
+            }
+        }
+        ServerMessage::AuthChallenge { .. }
+        | ServerMessage::AuthOk { .. }
+        | ServerMessage::TriggerUpdate { .. } => {}
+    }
+}
+
+fn spawn_inventory_push(outbound_tx: mpsc::Sender<AgentMessage>) {
+    tokio::spawn(async move {
+        if let Ok(inv) = tokio::task::spawn_blocking(collect_hardware_inventory).await {
+            let _ = outbound_tx.try_send(AgentMessage::Inventory(Box::new(inv)));
+        }
+    });
+}
+
 /// Maintains the persistent outbound WSS connection with Ed25519
 /// challenge-response auth, 30s heartbeat, exponential backoff (`2s..30s`),
-/// and disk-backed FIFO offline queueing.
+/// binary remote frame streaming, and disk-backed FIFO offline queueing.
 pub async fn run_ws_loop(
     cfg: WsLoopConfig,
-    mut outbound_rx: mpsc::Receiver<AgentMessage>,
-    server_msg_tx: mpsc::Sender<ServerMessage>,
+    mut channels: WsMediaChannels,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut queue = OfflineQueue::open(&cfg.queue_dir, cfg.queue_max_bytes)?;
@@ -210,12 +569,13 @@ pub async fn run_ws_loop(
         let session_result = connect_and_run_once(
             &cfg,
             &mut queue,
-            &mut outbound_rx,
-            &server_msg_tx,
+            &mut channels,
             &mut shutdown,
             &mut attempt,
         )
         .await;
+
+        let _ = channels.control_tx.try_send(WsControlEvent::Disconnected);
 
         match session_result {
             Ok(WsSessionExit::Shutdown) => return Ok(()),
@@ -229,10 +589,10 @@ pub async fn run_ws_loop(
             }
         }
 
-        // Drain any messages queued while offline before sleeping for backoff.
-        while let Ok(msg) = outbound_rx.try_recv() {
+        while let Ok(msg) = channels.outbound_rx.try_recv() {
             let _ = queue.push(&msg);
         }
+        while channels.outbound_binary_rx.try_recv().is_ok() {}
 
         let sleep = tokio::time::sleep(backoff_delay(attempt));
         tokio::pin!(sleep);
@@ -246,7 +606,7 @@ pub async fn run_ws_loop(
                         return Ok(());
                     }
                 }
-                maybe_msg = outbound_rx.recv(), if outbound_open => {
+                maybe_msg = channels.outbound_rx.recv(), if outbound_open => {
                     match maybe_msg {
                         Some(msg) => {
                             let _ = queue.push(&msg);
@@ -262,8 +622,7 @@ pub async fn run_ws_loop(
 async fn connect_and_run_once(
     cfg: &WsLoopConfig,
     queue: &mut OfflineQueue,
-    outbound_rx: &mut mpsc::Receiver<AgentMessage>,
-    server_msg_tx: &mpsc::Sender<ServerMessage>,
+    channels: &mut WsMediaChannels,
     shutdown: &mut watch::Receiver<bool>,
     attempt: &mut usize,
 ) -> Result<WsSessionExit> {
@@ -273,7 +632,6 @@ async fn connect_and_run_once(
         .await
         .with_context(|| format!("connect WSS {url}"))?;
 
-    // Wait for AuthChallenge (or immediate 4403 close if revoked).
     let challenge_frame = tokio::time::timeout(AUTH_WAIT_TIMEOUT, ws.next())
         .await
         .context("timed out waiting for AuthChallenge")?;
@@ -330,13 +688,14 @@ async fn connect_and_run_once(
 
     *attempt = 0;
 
-    // Replay queued messages FIFO; pop only after confirmed send.
     while let Some(queued) = queue.peek()? {
         if send_agent_msg(&mut ws, &queued).await.is_err() {
             return Ok(WsSessionExit::Disconnected);
         }
         let _ = queue.pop_front()?;
     }
+
+    let _ = channels.control_tx.try_send(WsControlEvent::Connected);
 
     let hb_duration = Duration::from_secs(if heartbeat_secs == 0 {
         DEFAULT_HEARTBEAT_SECS
@@ -346,6 +705,7 @@ async fn connect_and_run_once(
     let mut heartbeat = tokio::time::interval(hb_duration);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut outbound_open = true;
+    let mut bin_open = true;
 
     loop {
         tokio::select! {
@@ -356,12 +716,16 @@ async fn connect_and_run_once(
                 }
             }
             _ = heartbeat.tick() => {
+                let screen_locked = active_console_session_id()
+                    .ok()
+                    .and_then(query_session_locked)
+                    .unwrap_or(false);
                 let hb = AgentMessage::Heartbeat {
                     agent_version: cfg.agent_version.clone(),
-                    active_user: std::env::var("USERNAME").ok().filter(|s| !s.is_empty()),
-                    screen_locked: false,
+                    active_user: current_console_user(),
+                    screen_locked,
                     idle_seconds: 0,
-                    uptime_seconds: 0,
+                    uptime_seconds: System::uptime(),
                     timestamp: Utc::now(),
                 };
                 if send_agent_msg(&mut ws, &hb).await.is_err() {
@@ -369,7 +733,7 @@ async fn connect_and_run_once(
                     return Ok(WsSessionExit::Disconnected);
                 }
             }
-            maybe_out = outbound_rx.recv(), if outbound_open => {
+            maybe_out = channels.outbound_rx.recv(), if outbound_open => {
                 match maybe_out {
                     Some(msg) => {
                         if send_agent_msg(&mut ws, &msg).await.is_err() {
@@ -380,16 +744,33 @@ async fn connect_and_run_once(
                     None => outbound_open = false,
                 }
             }
+            maybe_bin = channels.outbound_binary_rx.recv(), if bin_open => {
+                match maybe_bin {
+                    Some(raw) => {
+                        if ws.send(WsMessage::Binary(raw.into())).await.is_err() {
+                            return Ok(WsSessionExit::Disconnected);
+                        }
+                    }
+                    None => bin_open = false,
+                }
+            }
             maybe_in = ws.next() => {
                 match maybe_in {
                     Some(Ok(WsMessage::Text(text))) => {
                         if let Ok(srv_msg) = serde_json::from_str::<ServerMessage>(&text) {
                             if let ServerMessage::Revoke { reason } = &srv_msg {
-                                let _ = server_msg_tx.try_send(srv_msg.clone());
+                                let _ = channels
+                                    .control_tx
+                                    .try_send(WsControlEvent::Message(srv_msg.clone()));
                                 return Ok(WsSessionExit::Revoked(reason.clone()));
                             }
-                            let _ = server_msg_tx.try_send(srv_msg);
+                            let _ = channels
+                                .control_tx
+                                .try_send(WsControlEvent::Message(srv_msg));
                         }
+                    }
+                    Some(Ok(WsMessage::Binary(data))) => {
+                        let _ = channels.inbound_binary_tx.try_send(data.to_vec());
                     }
                     Some(Ok(WsMessage::Close(Some(cf)))) if u16::from(cf.code) == WS_CLOSE_REVOKED => {
                         return Ok(WsSessionExit::Revoked(cf.reason.to_string()));
@@ -444,7 +825,6 @@ mod tests {
         assert!(q.total_bytes() <= cap);
         assert_eq!(q.len(), 2);
 
-        // Reopen from disk to prove persistence and FIFO ordering survive restarts.
         let mut reopened = OfflineQueue::open(&dir, cap).expect("reopen queue");
         let first = reopened.pop_front().expect("pop1").expect("msg");
         let second = reopened.pop_front().expect("pop2").expect("msg");
@@ -475,5 +855,14 @@ mod tests {
 
         let delays: Vec<u64> = (0..7).map(|i| backoff_delay(i).as_secs()).collect();
         assert_eq!(delays, vec![2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[test]
+    fn remote_input_gate_allows_only_active_remote_control() {
+        let sid = Uuid::new_v4();
+        assert!(!should_inject_input(None, RemoteMode::RemoteControl));
+        assert!(!should_inject_input(None, RemoteMode::LiveView));
+        assert!(!should_inject_input(Some(sid), RemoteMode::LiveView));
+        assert!(should_inject_input(Some(sid), RemoteMode::RemoteControl));
     }
 }

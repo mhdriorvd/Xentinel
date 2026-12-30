@@ -43,6 +43,12 @@ pub enum HubError {
     Serialize(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAcquireError {
+    Offline,
+    Busy,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentPresence {
     pub connected: bool,
@@ -64,6 +70,8 @@ struct AgentConnection {
     tx: mpsc::Sender<AgentOutbound>,
     close_tx: watch::Sender<Option<(u16, String)>>,
     binary_tx: Option<mpsc::Sender<Vec<u8>>>,
+    remote_event_tx: Option<mpsc::Sender<String>>,
+    active_remote_session_id: Option<Uuid>,
     screen_locked: bool,
     idle_seconds: u64,
     live_view_active: bool,
@@ -109,6 +117,8 @@ impl AgentHub {
             tx,
             close_tx,
             binary_tx: None,
+            remote_event_tx: None,
+            active_remote_session_id: None,
             screen_locked: false,
             idle_seconds: 0,
             live_view_active: false,
@@ -217,6 +227,25 @@ impl AgentHub {
             .map_err(|_| HubError::Disconnected(device_id))
     }
 
+    pub fn try_send_to_device(
+        &self,
+        device_id: Uuid,
+        msg: &ServerMessage,
+    ) -> Result<(), HubError> {
+        let payload =
+            serde_json::to_string(msg).map_err(|e| HubError::Serialize(e.to_string()))?;
+        let tx = {
+            let map = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            map.get(&device_id)
+                .map(|c| c.tx.clone())
+                .ok_or(HubError::Offline(device_id))?
+        };
+        tx.try_send(AgentOutbound::Text(payload)).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => HubError::Backpressure(device_id),
+            mpsc::error::TrySendError::Closed(_) => HubError::Disconnected(device_id),
+        })
+    }
+
     pub async fn send_binary_to_device(
         &self,
         device_id: Uuid,
@@ -254,6 +283,76 @@ impl AgentHub {
             .close_tx
             .send(Some((WS_CLOSE_REVOKED, truncate_ws_close_reason(reason))));
         true
+    }
+
+    /// Atomically acquires exclusive remote session ownership on the currently
+    /// connected agent, returning its `conn_id` so cleanup never clears a newer
+    /// connection's session.
+    pub fn try_acquire_remote_session(
+        &self,
+        device_id: Uuid,
+        session_id: Uuid,
+        binary_tx: mpsc::Sender<Vec<u8>>,
+        event_tx: mpsc::Sender<String>,
+    ) -> Result<Uuid, RemoteAcquireError> {
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let conn = map.get_mut(&device_id).ok_or(RemoteAcquireError::Offline)?;
+        if conn.active_remote_session_id.is_some() {
+            return Err(RemoteAcquireError::Busy);
+        }
+        conn.active_remote_session_id = Some(session_id);
+        conn.binary_tx = Some(binary_tx);
+        conn.remote_event_tx = Some(event_tx);
+        conn.live_view_active = true;
+        Ok(conn.conn_id)
+    }
+
+    pub fn release_remote_session(
+        &self,
+        device_id: Uuid,
+        conn_id: Uuid,
+        session_id: Uuid,
+    ) -> bool {
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = map.get_mut(&device_id) else {
+            return false;
+        };
+        if conn.conn_id != conn_id || conn.active_remote_session_id != Some(session_id) {
+            return false;
+        }
+        conn.active_remote_session_id = None;
+        conn.binary_tx = None;
+        conn.remote_event_tx = None;
+        conn.live_view_active = false;
+        true
+    }
+
+    fn forward_remote_event(
+        &self,
+        device_id: Uuid,
+        conn_id: Uuid,
+        session_id: Option<Uuid>,
+        payload: String,
+    ) {
+        let tx = {
+            let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let Some(conn) = map.get_mut(&device_id) else {
+                return;
+            };
+            if conn.conn_id != conn_id {
+                return;
+            }
+            conn.last_seen_at = Utc::now();
+            if let Some(sid) = session_id {
+                if conn.active_remote_session_id != Some(sid) {
+                    return;
+                }
+            }
+            conn.remote_event_tx.clone()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(payload);
+        }
     }
 
     /// Attaches a binary frame subscriber (used by Task 6 remote relay).
@@ -543,6 +642,58 @@ async fn handle_agent_socket(
                             break;
                         }
                         let _ = db::update_device_inventory(state.db.pool(), device_id, &inv).await;
+                    }
+                    AgentMessage::ShellOutputChunk {
+                        job_id,
+                        is_stderr,
+                        chunk,
+                    } => {
+                        if !state.hub.touch_seen(device_id, conn_id) {
+                            break;
+                        }
+                        let _ = db::append_shell_job_chunk(
+                            state.db.pool(),
+                            device_id,
+                            job_id,
+                            is_stderr,
+                            &chunk,
+                            db::MAX_SHELL_OUTPUT_BYTES,
+                        )
+                        .await;
+                    }
+                    AgentMessage::ShellCompleted(result) => {
+                        if !state.hub.touch_seen(device_id, conn_id) {
+                            break;
+                        }
+                        let _ = db::complete_shell_job(
+                            state.db.pool(),
+                            device_id,
+                            &result,
+                            db::MAX_SHELL_OUTPUT_BYTES,
+                        )
+                        .await;
+                    }
+                    AgentMessage::CaptureStopped { session_id, reason } => {
+                        let payload = serde_json::json!({
+                            "type": "capture_stopped",
+                            "session_id": session_id,
+                            "reason": reason,
+                        })
+                        .to_string();
+                        state
+                            .hub
+                            .forward_remote_event(device_id, conn_id, Some(session_id), payload);
+                    }
+                    AgentMessage::Error { code, message } => {
+                        let payload = serde_json::json!({
+                            "type": "agent_error",
+                            "code": code,
+                            "message": message,
+                        })
+                        .to_string();
+                        state
+                            .hub
+                            .forward_remote_event(device_id, conn_id, None, payload);
                     }
                     _ => {
                         if !state.hub.touch_seen(device_id, conn_id) {

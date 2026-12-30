@@ -4,7 +4,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use xentinel_protocol::messages::HardwareInventory;
+use xentinel_protocol::messages::{HardwareInventory, ShellKind, ShellResult};
 
 use crate::auth::{hash_password, AdminRole};
 
@@ -678,6 +678,222 @@ pub async fn update_device_inventory(
     .bind(&inv.os_build)
     .bind(&inv.agent_version)
     .bind(inventory_json)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub const MAX_SHELL_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ShellJobRow {
+    pub id: Uuid,
+    pub device_id: Uuid,
+    pub shell: String,
+    pub command: String,
+    pub status: String,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+fn shell_kind_to_db(shell: ShellKind) -> &'static str {
+    match shell {
+        ShellKind::PowerShell => "powershell",
+        ShellKind::Cmd => "cmd",
+    }
+}
+
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+pub async fn insert_shell_job(
+    pool: &PgPool,
+    device_id: Uuid,
+    admin_id: Uuid,
+    shell: ShellKind,
+    command: &str,
+    timeout_secs: i32,
+) -> Result<ShellJobRow, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query_as::<_, ShellJobRow>(
+        "WITH inserted AS (
+            INSERT INTO shell_jobs (id, device_id, admin_id, shell, command, timeout_secs, status)
+            VALUES ($1, $2, $3, $4, $5, $6, 'running')
+            RETURNING id, device_id, admin_id, shell, command, status, stdout, stderr,
+                      exit_code, truncated, created_at, completed_at
+         )
+         SELECT i.id, i.device_id, i.shell, i.command, i.status, i.stdout, i.stderr,
+                i.exit_code, i.truncated, a.email AS created_by, i.created_at, i.completed_at
+         FROM inserted i
+         LEFT JOIN admins a ON a.id = i.admin_id",
+    )
+    .bind(id)
+    .bind(device_id)
+    .bind(admin_id)
+    .bind(shell_kind_to_db(shell))
+    .bind(command)
+    .bind(timeout_secs)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn list_shell_jobs_for_device(
+    pool: &PgPool,
+    device_id: Uuid,
+    limit: i64,
+) -> Result<Vec<ShellJobRow>, sqlx::Error> {
+    sqlx::query_as::<_, ShellJobRow>(
+        "SELECT j.id, j.device_id, j.shell, j.command, j.status, j.stdout, j.stderr,
+                j.exit_code, j.truncated, a.email AS created_by, j.created_at, j.completed_at
+         FROM shell_jobs j
+         LEFT JOIN admins a ON a.id = j.admin_id
+         WHERE j.device_id = $1
+         ORDER BY j.created_at DESC
+         LIMIT $2",
+    )
+    .bind(device_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn fail_shell_job(
+    pool: &PgPool,
+    job_id: Uuid,
+    message: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE shell_jobs
+         SET status = 'failed', stderr = $2, completed_at = NOW()
+         WHERE id = $1 AND status IN ('pending', 'running')",
+    )
+    .bind(job_id)
+    .bind(message)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn append_shell_job_chunk(
+    pool: &PgPool,
+    device_id: Uuid,
+    job_id: Uuid,
+    is_stderr: bool,
+    chunk: &str,
+    max_bytes: usize,
+) -> Result<(), sqlx::Error> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+
+    let mut tx = pool.begin().await?;
+    let current = sqlx::query_as::<_, (String, Option<String>, Option<String>, bool)>(
+        "SELECT status, stdout, stderr, truncated
+         FROM shell_jobs
+         WHERE id = $1 AND device_id = $2
+         FOR UPDATE",
+    )
+    .bind(job_id)
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((status, stdout, stderr, already_truncated)) = current else {
+        return Ok(());
+    };
+    if status != "pending" && status != "running" {
+        return Ok(());
+    }
+
+    let used = stdout.as_deref().map_or(0, str::len) + stderr.as_deref().map_or(0, str::len);
+    let remaining = max_bytes.saturating_sub(used);
+    if remaining == 0 {
+        if !already_truncated {
+            sqlx::query("UPDATE shell_jobs SET truncated = TRUE WHERE id = $1")
+                .bind(job_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+
+    let (slice, clipped) = truncate_utf8_bytes(chunk, remaining);
+    let truncated = already_truncated || clipped;
+    if is_stderr {
+        let mut next = stderr.unwrap_or_default();
+        next.push_str(slice);
+        sqlx::query("UPDATE shell_jobs SET stderr = $2, truncated = $3 WHERE id = $1")
+            .bind(job_id)
+            .bind(next)
+            .bind(truncated)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        let mut next = stdout.unwrap_or_default();
+        next.push_str(slice);
+        sqlx::query("UPDATE shell_jobs SET stdout = $2, truncated = $3 WHERE id = $1")
+            .bind(job_id)
+            .bind(next)
+            .bind(truncated)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn complete_shell_job(
+    pool: &PgPool,
+    device_id: Uuid,
+    result: &ShellResult,
+    max_bytes: usize,
+) -> Result<(), sqlx::Error> {
+    let status = if result.timed_out {
+        "timeout"
+    } else if result.exit_code == Some(0) {
+        "completed"
+    } else {
+        "failed"
+    };
+
+    let (stdout_capped, out_clipped) = truncate_utf8_bytes(&result.stdout, max_bytes);
+    let stderr_budget = max_bytes.saturating_sub(stdout_capped.len());
+    let (stderr_capped, err_clipped) = truncate_utf8_bytes(&result.stderr, stderr_budget);
+    let truncated = result.truncated || out_clipped || err_clipped;
+
+    sqlx::query(
+        "UPDATE shell_jobs
+         SET status = $3,
+             stdout = COALESCE(NULLIF($4, ''), stdout),
+             stderr = COALESCE(NULLIF($5, ''), stderr),
+             exit_code = $6,
+             truncated = (truncated OR $7),
+             completed_at = $8
+         WHERE id = $1 AND device_id = $2 AND status IN ('pending', 'running')",
+    )
+    .bind(result.job_id)
+    .bind(device_id)
+    .bind(status)
+    .bind(stdout_capped)
+    .bind(stderr_capped)
+    .bind(result.exit_code)
+    .bind(truncated)
+    .bind(result.completed_at)
     .execute(pool)
     .await?;
     Ok(())

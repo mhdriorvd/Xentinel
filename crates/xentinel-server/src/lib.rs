@@ -1,10 +1,12 @@
 pub mod auth;
 pub mod db;
+pub mod remote_relay;
 pub mod routes_admin;
 pub mod routes_agent;
 pub mod ws_hub;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -23,6 +25,7 @@ pub struct AppState {
     pub login_limiter: LoginRateLimiter,
     pub system_metrics: Arc<Mutex<System>>,
     pub hub: AgentHub,
+    pub remote_idle_timeout: Duration,
 }
 
 impl AppState {
@@ -36,7 +39,13 @@ impl AppState {
             login_limiter: LoginRateLimiter::default(),
             system_metrics: Arc::new(Mutex::new(system)),
             hub: AgentHub::new(),
+            remote_idle_timeout: remote_relay::DEFAULT_IDLE_TIMEOUT,
         }
+    }
+
+    pub fn with_remote_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.remote_idle_timeout = timeout;
+        self
     }
 }
 
@@ -100,5 +109,6 @@ pub fn build_app(state: AppState) -> axum::Router {
     routes_admin::router()
         .merge(routes_agent::router())
         .merge(ws_hub::router())
+        .merge(remote_relay::router())
         .with_state(state)
 }

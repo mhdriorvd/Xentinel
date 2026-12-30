@@ -8,7 +8,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-    KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
+    KEY_WOW64_64KEY, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
 use xentinel_protocol::auth::{generate_keypair, SigningKey};
@@ -145,7 +145,7 @@ pub async fn ensure_enrolled(
     Ok((enrolled.device_id, signing_key))
 }
 
-fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Result<String> {
+pub(crate) fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Result<String> {
     let subkey_w = to_wide_null(subkey);
     let value_w = to_wide_null(value_name);
     let mut hkey = HKEY::default();
@@ -206,6 +206,47 @@ fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Result<String> {
         .collect();
     let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
     Ok(String::from_utf16_lossy(&u16_slice[..end]))
+}
+
+pub(crate) fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Result<u32> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let mut hkey = HKEY::default();
+
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if open_err != ERROR_SUCCESS {
+        bail!("RegOpenKeyExW failed with error {}", open_err.0);
+    }
+    let _guard = HkeyGuard(hkey);
+
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut val = 0u32;
+    let mut byte_len = std::mem::size_of::<u32>() as u32;
+    let read_err = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&mut val as *mut u32).cast::<u8>()),
+            Some(&mut byte_len),
+        )
+    };
+    if read_err != ERROR_SUCCESS {
+        bail!("RegQueryValueExW DWORD read failed with error {}", read_err.0);
+    }
+    if reg_type != REG_DWORD || byte_len != 4 {
+        bail!("registry value is not REG_DWORD (type={})", reg_type.0);
+    }
+    Ok(val)
 }
 
 fn read_smbios_serial() -> Option<String> {

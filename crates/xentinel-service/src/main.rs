@@ -1,8 +1,9 @@
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -10,9 +11,14 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::{define_windows_service, service_dispatcher};
 use xentinel_protocol::frames::decode_tile_frame;
 use xentinel_protocol::messages::{QualityPreset, RemoteMode};
+use xentinel_service::config::AgentConfig;
+use xentinel_service::enroll::ensure_enrolled;
 use xentinel_service::session_mgr::{
     build_pipe_security_sddl, sibling_helper_exe, BridgeMode, HelperBridge, HelperCommand,
     HelperEvent,
+};
+use xentinel_service::ws_client::{
+    run_agent_runtime, WsLoopConfig, DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
 };
 
 const SERVICE_NAME: &str = "XentinelService";
@@ -159,6 +165,32 @@ async fn run_spike_smoke() -> Result<()> {
     Ok(())
 }
 
+async fn try_build_ws_config(data_dir: PathBuf, apply_dacl: bool) -> Option<WsLoopConfig> {
+    let mut cfg = match AgentConfig::load_from_dir(&data_dir) {
+        Ok(Some(c)) => c,
+        Ok(None) => return None,
+        Err(err) => {
+            eprintln!("xentinel-service config load failed: {err:#}");
+            return None;
+        }
+    };
+    let (device_id, signing_key) = match ensure_enrolled(&mut cfg, apply_dacl).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("xentinel-service enrollment failed: {err:#}");
+            return None;
+        }
+    };
+    Some(WsLoopConfig {
+        server_url: cfg.server_url,
+        device_id,
+        signing_key,
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        queue_dir: data_dir.join("queue"),
+        queue_max_bytes: DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
+    })
+}
+
 async fn run_console() -> Result<()> {
     let mut bridge = HelperBridge::default_console()?;
     bridge.start_and_connect(CONNECT_TIMEOUT).await?;
@@ -166,6 +198,27 @@ async fn run_console() -> Result<()> {
         "xentinel-service console mode running on {} (Ctrl+C to exit)",
         bridge.pipe_name()
     );
+
+    let data_dir = std::env::var_os("XENTINEL_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(AgentConfig::default_path);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    if let Some(ws_cfg) = try_build_ws_config(data_dir, false).await {
+        println!(
+            "xentinel-service connected runtime enabled for device {}",
+            ws_cfg.device_id
+        );
+        let ctrl_c = tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = shutdown_tx.send(true);
+        });
+        let res = run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx).await;
+        ctrl_c.abort();
+        return res;
+    }
+
+    println!("xentinel-service config.json not found; running local helper idle mode");
     tokio::signal::ctrl_c()
         .await
         .context("wait for Ctrl+C signal")?;
@@ -221,25 +274,36 @@ fn run_windows_service() -> Result<()> {
         };
         let _ = bridge.start_and_connect(CONNECT_TIMEOUT).await;
 
-        let mut desktop_poll = tokio::time::interval(DESKTOP_POLL_INTERVAL);
-        desktop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let data_dir = AgentConfig::default_path();
+        if let Some(ws_cfg) = try_build_ws_config(data_dir, true).await {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let stopper = tokio::spawn(async move {
+                let _ = stop_rx.recv().await;
+                let _ = shutdown_tx.send(true);
+            });
+            let _ = run_agent_runtime(ws_cfg, &mut bridge, shutdown_rx).await;
+            stopper.abort();
+        } else {
+            let mut desktop_poll = tokio::time::interval(DESKTOP_POLL_INTERVAL);
+            desktop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
-            tokio::select! {
-                _ = stop_rx.recv() => break,
-                _ = desktop_poll.tick() => {
-                    let _ = bridge.ensure_active_desktop(CONNECT_TIMEOUT).await;
-                }
-                ev = bridge.recv_event(), if bridge.is_connected() => {
-                    if let Ok(HelperEvent::DesktopSwitched { .. }) = ev {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.recv() => break,
+                    _ = desktop_poll.tick() => {
                         let _ = bridge.ensure_active_desktop(CONNECT_TIMEOUT).await;
+                    }
+                    ev = bridge.recv_event(), if bridge.is_connected() => {
+                        if let Ok(HelperEvent::DesktopSwitched { .. }) = ev {
+                            let _ = bridge.ensure_active_desktop(CONNECT_TIMEOUT).await;
+                        }
                     }
                 }
             }
+            bridge.shutdown().await;
         }
 
         set_state(ServiceState::StopPending, ServiceControlAccept::empty());
-        bridge.shutdown().await;
     });
 
     set_state(ServiceState::Stopped, ServiceControlAccept::empty());

@@ -16,20 +16,26 @@ use serde_json::{json, Value};
 use sysinfo::{Disks, System};
 use uuid::Uuid;
 use xentinel_protocol::auth::sha256_hex;
-use xentinel_protocol::messages::DiskInfo;
+use xentinel_protocol::messages::{DiskInfo, ServerMessage, ShellKind};
 
 use crate::auth::{
     build_clear_session_cookie, build_session_cookie, dummy_password_hash, extract_client_ip,
     extract_session_token, generate_session_token, hash_password, hash_session_token, require_role,
     verify_password, AdminRole, AdminUserResponse, AuthAdmin, SESSION_TTL_SECS,
 };
-use crate::db::{self, append_audit_log, DeviceRow, EnrollmentTokenRow, NewAuditLog};
+use crate::db::{
+    self, append_audit_log, DeviceRow, EnrollmentTokenRow, NewAuditLog, ShellJobRow,
+};
 use crate::ws_hub::AgentPresence;
 use crate::{ApiError, AppState};
 
 const MIN_ADMIN_PASSWORD_LEN: usize = 10;
 const DEFAULT_AUDIT_LIMIT: i64 = 200;
 const MAX_AUDIT_LIMIT: i64 = 500;
+const DEFAULT_SHELL_JOBS_LIMIT: i64 = 50;
+const DEFAULT_SHELL_TIMEOUT_SECS: i32 = 60;
+const MAX_SHELL_TIMEOUT_SECS: i32 = 300;
+const MAX_SHELL_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_EXPIRY_HOURS: i64 = 87_600;
 const IDLE_STATUS_THRESHOLD_SECS: u64 = 300;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -226,6 +232,56 @@ fn inv_str(inv: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ShellRequest {
+    pub shell: String,
+    pub command: String,
+    pub timeout_secs: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShellJobResponse {
+    pub id: Uuid,
+    pub device_id: Uuid,
+    pub shell: String,
+    pub command: String,
+    pub status: String,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub exit_code: Option<i32>,
+    pub created_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl From<ShellJobRow> for ShellJobResponse {
+    fn from(row: ShellJobRow) -> Self {
+        Self {
+            id: row.id,
+            device_id: row.device_id,
+            shell: row.shell,
+            command: row.command,
+            status: row.status,
+            stdout: row.stdout,
+            stderr: row.stderr,
+            exit_code: row.exit_code,
+            created_by: row.created_by,
+            created_at: row.created_at,
+            completed_at: row.completed_at,
+        }
+    }
+}
+
+fn parse_shell_kind(raw: &str) -> Result<ShellKind, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "powershell" => Ok(ShellKind::PowerShell),
+        "cmd" => Ok(ShellKind::Cmd),
+        _ => Err(ApiError::bad_request(
+            "Jenis shell tidak valid (gunakan 'powershell' atau 'cmd').",
+        )),
+    }
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/login", post(login_handler))
@@ -242,6 +298,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/admin/devices/{id}/revoke",
             post(revoke_device_handler),
+        )
+        .route(
+            "/api/v1/admin/devices/{id}/shell",
+            post(run_device_shell_handler),
+        )
+        .route(
+            "/api/v1/admin/devices/{id}/shell-jobs",
+            get(list_device_shell_jobs_handler),
         )
         .route(
             "/api/v1/admin/enrollment-tokens",
@@ -648,6 +712,105 @@ async fn revoke_device_handler(
     .await?;
 
     Ok(Json(DeviceResponse::from_row(updated, None)))
+}
+
+async fn run_device_shell_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<ShellRequest>,
+) -> Result<(StatusCode, Json<ShellJobResponse>), ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+
+    let shell_kind = parse_shell_kind(&payload.shell)?;
+    let command = payload.command.trim();
+    if command.is_empty() {
+        return Err(ApiError::bad_request("Command tidak boleh kosong."));
+    }
+    if command.len() > MAX_SHELL_COMMAND_BYTES {
+        return Err(ApiError::bad_request("Command melebihi batas maksimum 64 KiB."));
+    }
+    let timeout_secs = payload.timeout_secs.unwrap_or(DEFAULT_SHELL_TIMEOUT_SECS);
+    if !(1..=MAX_SHELL_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(ApiError::bad_request("timeout_secs harus antara 1 sampai 300."));
+    }
+
+    let device = db::find_device(state.db.pool(), id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Perangkat tidak ditemukan."))?;
+    if device.revoked {
+        return Err(ApiError::conflict("Perangkat sudah di-revoke."));
+    }
+    if !state.hub.is_online(id) {
+        return Err(ApiError::conflict("Perangkat sedang offline."));
+    }
+
+    let job = db::insert_shell_job(
+        state.db.pool(),
+        id,
+        admin.id,
+        shell_kind,
+        command,
+        timeout_secs,
+    )
+    .await?;
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: Some(id),
+            action: "shell_executed",
+            target_type: Some("device"),
+            target_id: Some(&id.to_string()),
+            target_label: Some(&device.hostname),
+            detail: Some(&format!("shell={} job_id={}", job.shell, job.id)),
+            ip_address: Some(&client_ip),
+            details_json: json!({
+                "job_id": job.id,
+                "shell": job.shell,
+                "timeout_secs": timeout_secs,
+                "command": command,
+            }),
+        },
+    )
+    .await?;
+
+    let msg = ServerMessage::RunShell {
+        job_id: job.id,
+        shell: shell_kind,
+        command: command.to_string(),
+        timeout_secs: timeout_secs as u32,
+    };
+    if state.hub.send_to_device(id, &msg).await.is_err() {
+        let _ = db::fail_shell_job(
+            state.db.pool(),
+            job.id,
+            "Perangkat terputus sebelum perintah dapat dikirim.",
+        )
+        .await;
+        return Err(ApiError::conflict(
+            "Perangkat terputus sebelum perintah dapat dikirim.",
+        ));
+    }
+
+    Ok((StatusCode::CREATED, Json(ShellJobResponse::from(job))))
+}
+
+async fn list_device_shell_jobs_handler(
+    State(state): State<AppState>,
+    _admin: AuthAdmin,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<ShellJobResponse>>, ApiError> {
+    let exists = db::find_device(state.db.pool(), id).await?.is_some();
+    if !exists {
+        return Err(ApiError::not_found("Perangkat tidak ditemukan."));
+    }
+    let rows = db::list_shell_jobs_for_device(state.db.pool(), id, DEFAULT_SHELL_JOBS_LIMIT).await?;
+    Ok(Json(rows.into_iter().map(ShellJobResponse::from).collect()))
 }
 
 async fn list_enrollment_tokens_handler(
