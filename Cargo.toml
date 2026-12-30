@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "crates/xentinel-protocol",
     "crates/xentinel-helper",
+    "crates/xentinel-service",
 ]
