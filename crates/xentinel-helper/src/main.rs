@@ -381,6 +381,7 @@ struct CaptureOutcome {
 
 struct HelperState {
     monitors: Vec<MonitorRect>,
+    active_monitor: Option<MonitorRect>,
     mode: RemoteMode,
     quality: QualityPreset,
     capturing: bool,
@@ -397,6 +398,7 @@ impl HelperState {
     fn new(monitors: Vec<MonitorRect>, current_desktop: &'static str) -> Self {
         Self {
             monitors,
+            active_monitor: None,
             mode: RemoteMode::LiveView,
             quality: QualityPreset::Auto,
             capturing: false,
@@ -422,10 +424,20 @@ impl HelperState {
 
     fn stop_capture(&mut self) {
         self.capturing = false;
+        self.active_monitor = None;
         self.capture_gen = self.capture_gen.wrapping_add(1);
         self.capturer = None;
         self.ticker = None;
         self.sent_initial_frame = false;
+    }
+
+    fn set_active_monitor(&mut self, mon: MonitorRect) {
+        self.active_monitor = Some(mon);
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        self.sent_initial_frame = false;
+        if let Some(cap) = self.capturer.as_mut() {
+            cap.set_monitor(mon);
+        }
     }
 
     async fn check_desktop_switch(&mut self, ctrl_tx: &mpsc::Sender<Vec<u8>>) -> Result<()> {
@@ -476,6 +488,7 @@ impl HelperState {
                 };
                 self.mode = mode;
                 self.quality = quality;
+                self.active_monitor = Some(mon);
                 self.capturing = true;
                 self.capture_gen = self.capture_gen.wrapping_add(1);
                 self.sent_initial_frame = false;
@@ -511,11 +524,7 @@ impl HelperState {
                     }
                 }
                 if let Some(mon) = select_monitor(&self.monitors, monitor_id) {
-                    self.capture_gen = self.capture_gen.wrapping_add(1);
-                    self.sent_initial_frame = false;
-                    if let Some(cap) = self.capturer.as_mut() {
-                        cap.set_monitor(mon);
-                    }
+                    self.set_active_monitor(mon);
                 } else {
                     send_ctrl_event(
                         ctrl_tx,
@@ -609,14 +618,25 @@ impl HelperState {
         ctrl_tx: &mpsc::Sender<Vec<u8>>,
         frame_tx: &mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
-        if !self.capturing || outcome.gen != self.capture_gen {
-            // Stop/restart/monitor change occurred while capture was in flight; drop stale result.
+        if !self.capturing {
+            // Capture was stopped while in flight; drop both frame and capturer.
             return Ok(());
         }
-        let mut cap = outcome.capturer;
-        cap.set_quality(self.quality);
+
+        // Always restore the capturer while active so SetMonitor/SetQuality during an
+        // in-flight capture never leaves self.capturer == None and stalls future ticks.
         if self.capturer.is_none() {
+            let mut cap = outcome.capturer;
+            cap.set_quality(self.quality);
+            if let Some(mon) = self.active_monitor {
+                cap.set_monitor(mon);
+            }
             self.capturer = Some(cap);
+        }
+
+        if outcome.gen != self.capture_gen {
+            // Discard stale frame bytes from before the restart/monitor change.
+            return Ok(());
         }
 
         match outcome.encoded {
@@ -932,5 +952,110 @@ mod tests {
             .await
             .unwrap();
         assert!(ctrl_rx.try_recv().is_err(), "expected no error in RemoteControl");
+    }
+
+    #[tokio::test]
+    async fn set_monitor_and_set_quality_during_in_flight_capture_restore_capturer_and_drop_stale_frame() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(2);
+        let mon0 = MonitorRect {
+            id: 0,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mon1 = MonitorRect {
+            id: 1,
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut state = HelperState::new(vec![mon0, mon1], "Default");
+        state.capturing = true;
+        state.active_monitor = Some(mon0);
+        state.quality = QualityPreset::Auto;
+        state.capture_gen = 1;
+        state.sent_initial_frame = true;
+
+        // Simulate spawn_capture_if_ready() having moved the capturer into spawn_blocking.
+        let stale_gen = state.capture_gen;
+        let stale_capturer = ScreenCapturer::new(mon0, QualityPreset::Auto);
+        state.capturer = None;
+
+        // Switch monitor and quality while capture is in flight.
+        state.set_active_monitor(mon1);
+        state
+            .handle_command(
+                &ctrl_tx,
+                HelperCommand::SetQuality {
+                    quality: QualityPreset::HighText,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(state.capture_gen > stale_gen);
+        assert_eq!(state.active_monitor, Some(mon1));
+        assert_eq!(state.quality, QualityPreset::HighText);
+        assert!(!state.sent_initial_frame);
+        assert!(state.capturer.is_none());
+
+        // Returning stale outcome must discard its frame while restoring the capturer.
+        state
+            .finish_capture(
+                CaptureOutcome {
+                    gen: stale_gen,
+                    capturer: stale_capturer,
+                    encoded: Ok(Some(vec![IPC_TAG_TILE_FRAME, 0x01])),
+                },
+                &ctrl_tx,
+                &frame_tx,
+            )
+            .await
+            .unwrap();
+        assert!(frame_rx.try_recv().is_err(), "stale frame must be dropped");
+        assert!(ctrl_rx.try_recv().is_err(), "expected no error event");
+        assert!(state.capturer.is_some(), "capturer must be restored");
+        assert!(!state.sent_initial_frame);
+        assert!(state.capturing);
+
+        // Next in-flight capture with current generation emits frame cleanly.
+        let fresh_gen = state.capture_gen;
+        let fresh_capturer = state.capturer.take().unwrap();
+        state
+            .finish_capture(
+                CaptureOutcome {
+                    gen: fresh_gen,
+                    capturer: fresh_capturer,
+                    encoded: Ok(Some(vec![IPC_TAG_TILE_FRAME, 0x02])),
+                },
+                &ctrl_tx,
+                &frame_tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(frame_rx.try_recv().unwrap(), vec![IPC_TAG_TILE_FRAME, 0x02]);
+        assert!(state.sent_initial_frame);
+        assert!(state.capturer.is_some());
+
+        // Stopping capture while in flight must drop both frame and capturer.
+        let stopped_gen = state.capture_gen;
+        let stopped_capturer = state.capturer.take().unwrap();
+        state.stop_capture();
+        state
+            .finish_capture(
+                CaptureOutcome {
+                    gen: stopped_gen,
+                    capturer: stopped_capturer,
+                    encoded: Ok(Some(vec![IPC_TAG_TILE_FRAME, 0x03])),
+                },
+                &ctrl_tx,
+                &frame_tx,
+            )
+            .await
+            .unwrap();
+        assert!(frame_rx.try_recv().is_err());
+        assert!(state.capturer.is_none());
     }
 }
