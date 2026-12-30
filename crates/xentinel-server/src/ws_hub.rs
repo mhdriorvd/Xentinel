@@ -14,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 use xentinel_protocol::auth::{verify_signature, VerifyingKey};
 use xentinel_protocol::messages::{AgentMessage, ServerMessage};
@@ -27,6 +27,7 @@ pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WS_CLOSE_AUTH_FAILED: u16 = 4401;
 pub const WS_CLOSE_REVOKED: u16 = 4403;
+pub const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
 
 const AGENT_CHANNEL_CAP: usize = 64;
 
@@ -137,28 +138,34 @@ impl AgentHub {
         active_user: Option<String>,
         screen_locked: bool,
         idle_seconds: u64,
-    ) {
+    ) -> bool {
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(conn) = map.get_mut(&device_id) {
-            if conn.conn_id == conn_id {
-                conn.agent_version = Some(agent_version);
-                if active_user.is_some() {
-                    conn.active_user = active_user;
-                }
-                conn.screen_locked = screen_locked;
-                conn.idle_seconds = idle_seconds;
-                conn.last_seen_at = Utc::now();
-            }
+        let Some(conn) = map.get_mut(&device_id) else {
+            return false;
+        };
+        if conn.conn_id != conn_id {
+            return false;
         }
+        conn.agent_version = Some(agent_version);
+        if active_user.is_some() {
+            conn.active_user = active_user;
+        }
+        conn.screen_locked = screen_locked;
+        conn.idle_seconds = idle_seconds;
+        conn.last_seen_at = Utc::now();
+        true
     }
 
-    fn touch_seen(&self, device_id: Uuid, conn_id: Uuid) {
+    fn touch_seen(&self, device_id: Uuid, conn_id: Uuid) -> bool {
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(conn) = map.get_mut(&device_id) {
-            if conn.conn_id == conn_id {
-                conn.last_seen_at = Utc::now();
-            }
+        let Some(conn) = map.get_mut(&device_id) else {
+            return false;
+        };
+        if conn.conn_id != conn_id {
+            return false;
         }
+        conn.last_seen_at = Utc::now();
+        true
     }
 
     pub fn is_online(&self, device_id: Uuid) -> bool {
@@ -245,7 +252,7 @@ impl AgentHub {
         }
         let _ = conn
             .close_tx
-            .send(Some((WS_CLOSE_REVOKED, reason.to_string())));
+            .send(Some((WS_CLOSE_REVOKED, truncate_ws_close_reason(reason))));
         true
     }
 
@@ -441,31 +448,21 @@ async fn handle_agent_socket(
         return;
     }
 
-    let writer = tokio::spawn(async move {
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
+    let _writer = tokio::spawn(async move {
+        let mut pending_close: Option<(u16, String)> = None;
         loop {
             tokio::select! {
-                changed = close_rx.changed() => {
-                    if changed.is_ok() {
-                        let close_info = close_rx.borrow().clone();
-                        if let Some((code, reason)) = close_info {
-                            // Flush any queued final control message (e.g. Revoke) before closing.
-                            while let Ok(pending) = out_rx.try_recv() {
-                                if let AgentOutbound::Text(text) = pending {
-                                    let _ = ws_tx.send(Message::Text(text.into())).await;
-                                }
-                            }
-                            let _ = ws_tx
-                                .send(Message::Close(Some(CloseFrame {
-                                    code,
-                                    reason: reason.into(),
-                                })))
-                                .await;
-                        }
-                    }
+                biased;
+                _ = close_rx.changed() => {
+                    pending_close = close_rx.borrow().clone();
                     break;
                 }
                 maybe_msg = out_rx.recv() => {
                     let Some(msg) = maybe_msg else {
+                        // `register`/`disconnect_device` may drop `tx` and `close_tx` together;
+                        // always inspect `close_rx` before exiting so CloseFrame(1000/4403) is sent.
+                        pending_close = close_rx.borrow().clone();
                         break;
                     };
                     let frame = match msg {
@@ -478,12 +475,32 @@ async fn handle_agent_socket(
                 }
             }
         }
+        if let Some((code, reason)) = pending_close {
+            // Flush any queued final control message (e.g. Revoke) before closing.
+            while let Ok(pending) = out_rx.try_recv() {
+                if let AgentOutbound::Text(text) = pending {
+                    let _ = ws_tx.send(Message::Text(text.into())).await;
+                }
+            }
+            let _ = ws_tx
+                .send(Message::Close(Some(CloseFrame {
+                    code,
+                    reason: truncate_ws_close_reason(&reason).into(),
+                })))
+                .await;
+        }
+        let _ = ws_tx.flush().await;
+        let _ = writer_done_tx.send(());
     });
 
     loop {
-        let next_frame = match tokio::time::timeout(HEARTBEAT_TIMEOUT, ws_rx.next()).await {
-            Ok(Some(Ok(frame))) => frame,
-            _ => break,
+        let next_frame = tokio::select! {
+            biased;
+            _ = &mut writer_done_rx => break,
+            res = tokio::time::timeout(HEARTBEAT_TIMEOUT, ws_rx.next()) => match res {
+                Ok(Some(Ok(frame))) => frame,
+                _ => break,
+            },
         };
 
         match next_frame {
@@ -500,14 +517,16 @@ async fn handle_agent_socket(
                         uptime_seconds,
                         ..
                     } => {
-                        state.hub.record_heartbeat(
+                        if !state.hub.record_heartbeat(
                             device_id,
                             conn_id,
                             agent_version.clone(),
                             active_user.clone(),
                             screen_locked,
                             idle_seconds,
-                        );
+                        ) {
+                            break;
+                        }
                         let _ = db::update_device_heartbeat(
                             state.db.pool(),
                             device_id,
@@ -520,29 +539,44 @@ async fn handle_agent_socket(
                         .await;
                     }
                     AgentMessage::Inventory(inv) => {
-                        state.hub.touch_seen(device_id, conn_id);
+                        if !state.hub.touch_seen(device_id, conn_id) {
+                            break;
+                        }
                         let _ = db::update_device_inventory(state.db.pool(), device_id, &inv).await;
                     }
                     _ => {
-                        state.hub.touch_seen(device_id, conn_id);
+                        if !state.hub.touch_seen(device_id, conn_id) {
+                            break;
+                        }
                     }
                 }
             }
             Message::Binary(data) => {
                 state.hub.forward_binary(device_id, conn_id, data.to_vec());
             }
-            Message::Pong(_) => {
-                state.hub.touch_seen(device_id, conn_id);
-            }
-            Message::Ping(_) => {
-                state.hub.touch_seen(device_id, conn_id);
+            Message::Pong(_) | Message::Ping(_) => {
+                if !state.hub.touch_seen(device_id, conn_id) {
+                    break;
+                }
             }
             Message::Close(_) => break,
         }
     }
 
+    // Do not abort `_writer`: unregister drops `out_tx`/`close_tx` so it exits
+    // cleanly right after flushing any queued CloseFrame(4403/1000).
     state.hub.unregister(device_id, conn_id);
-    writer.abort();
+}
+
+pub fn truncate_ws_close_reason(reason: &str) -> String {
+    if reason.len() <= MAX_WS_CLOSE_REASON_BYTES {
+        return reason.to_string();
+    }
+    let mut end = MAX_WS_CLOSE_REASON_BYTES;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_string()
 }
 
 pub fn parse_verifying_key_b64(public_key_b64: &str) -> Result<VerifyingKey, &'static str> {
@@ -557,8 +591,33 @@ async fn send_close(socket: &mut WebSocket, code: u16, reason: &str) {
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code,
-            reason: reason.to_string().into(),
+            reason: truncate_ws_close_reason(reason).into(),
         })))
         .await;
     let _ = socket.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_ws_close_reason_respects_rfc6455_and_utf8_boundaries() {
+        assert_eq!(truncate_ws_close_reason("device revoked"), "device revoked");
+
+        let ascii_200 = "a".repeat(200);
+        let truncated_ascii = truncate_ws_close_reason(&ascii_200);
+        assert_eq!(truncated_ascii.len(), MAX_WS_CLOSE_REASON_BYTES);
+
+        // 122 ASCII bytes + 4-byte emoji (126 bytes total): must truncate to 122 bytes.
+        let boundary = format!("{}🔒X", "x".repeat(122));
+        let truncated_utf8 = truncate_ws_close_reason(&boundary);
+        assert_eq!(truncated_utf8.len(), 122);
+        assert!(truncated_utf8.chars().all(|c| c == 'x'));
+
+        let multi_byte = "é".repeat(80);
+        let truncated_multi = truncate_ws_close_reason(&multi_byte);
+        assert!(truncated_multi.len() <= MAX_WS_CLOSE_REASON_BYTES);
+        assert_eq!(truncated_multi.len(), 122);
+    }
 }

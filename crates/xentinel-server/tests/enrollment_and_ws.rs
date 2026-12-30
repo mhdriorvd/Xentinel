@@ -636,3 +636,208 @@ async fn enrollment_token_max_uses_concurrent_lock_and_auditor_rbac() {
     .await;
     assert_eq!(after_del.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn superseded_ws_connection_cannot_overwrite_device_state_and_exits() {
+    use chrono::Utc;
+    use xentinel_protocol::messages::HardwareInventory;
+
+    let (app, state, addr, _guard) = setup_server().await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+    let tok = create_enrollment_token(&app, &cookie, "Supersede Test", Some(2), Some(24)).await;
+
+    let (sk, pk) = generate_keypair();
+    let enroll_res = enroll_device(
+        &app,
+        tok["token"].as_str().unwrap(),
+        "LAPTOP-LIVE",
+        "BIOS-SUP|GUID-SUP",
+        &STANDARD.encode(pk.to_bytes()),
+    )
+    .await;
+    let device_id = Uuid::parse_str(body_json(enroll_res).await["device_id"].as_str().unwrap())
+        .unwrap();
+
+    // Connect ws_old and establish baseline state.
+    let mut ws_old = connect_ws_and_auth(addr, device_id, &sk)
+        .await
+        .expect("ws_old auth");
+    let hb_initial = serde_json::to_string(&AgentMessage::Heartbeat {
+        agent_version: "1.0.0".into(),
+        active_user: Some("alice".into()),
+        screen_locked: false,
+        idle_seconds: 5,
+        uptime_seconds: 60,
+        timestamp: Utc::now(),
+    })
+    .unwrap();
+    ws_old
+        .send(WsMessage::Text(hb_initial.into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Connect ws_mid to supersede ws_old without trailing client writes; ws_old must
+    // receive CloseFrame(1000) cleanly (proving writer flushed before exiting).
+    let mut ws_mid = connect_ws_and_auth(addr, device_id, &sk)
+        .await
+        .expect("ws_mid auth");
+    let old_close = tokio::time::timeout(Duration::from_secs(3), ws_old.next())
+        .await
+        .expect("ws_old must close promptly when superseded")
+        .expect("ws_old close item")
+        .expect("ws_old close ok");
+    match old_close {
+        WsMessage::Close(Some(cf)) => assert_eq!(u16::from(cf.code), 1000),
+        other => panic!("expected ws_old close code 1000, got {other:?}"),
+    }
+
+    // Now connect ws_new to supersede ws_mid, and send stale frames from ws_mid while
+    // it may still be open on the client side; DB state must stay owned by ws_new.
+    let mut ws_new = connect_ws_and_auth(addr, device_id, &sk)
+        .await
+        .expect("ws_new auth");
+    let hb_new = serde_json::to_string(&AgentMessage::Heartbeat {
+        agent_version: "2.0.0".into(),
+        active_user: Some("bob".into()),
+        screen_locked: false,
+        idle_seconds: 1,
+        uptime_seconds: 120,
+        timestamp: Utc::now(),
+    })
+    .unwrap();
+    ws_new.send(WsMessage::Text(hb_new.into())).await.unwrap();
+
+    let hb_stale = serde_json::to_string(&AgentMessage::Heartbeat {
+        agent_version: "9.9.9-stale".into(),
+        active_user: Some("mallory".into()),
+        screen_locked: true,
+        idle_seconds: 999,
+        uptime_seconds: 1,
+        timestamp: Utc::now(),
+    })
+    .unwrap();
+    let _ = ws_mid.send(WsMessage::Text(hb_stale.into())).await;
+    let inv_stale = serde_json::to_string(&AgentMessage::Inventory(Box::new(HardwareInventory {
+        hostname: "STALE-HOST".into(),
+        last_user: Some("mallory".into()),
+        os_edition: "FakeOS".into(),
+        os_build: "0".into(),
+        agent_version: "9.9.9-stale".into(),
+        bios_serial: "STALE".into(),
+        hardware_fingerprint: "BIOS-SUP|GUID-SUP".into(),
+        manufacturer: "Stale".into(),
+        model: "Stale".into(),
+        cpu: "Stale".into(),
+        ram_mb: 1,
+        disks: vec![],
+        ip_address: None,
+        mac_address: None,
+        uptime_seconds: 0,
+    })))
+    .unwrap();
+    let _ = ws_mid.send(WsMessage::Text(inv_stale.into())).await;
+
+    // On Windows Winsock, sending stale bytes into a server-closed socket may surface
+    // either Close(1000) or TCP abort/EOF; in all cases ws_mid must terminate promptly.
+    match tokio::time::timeout(Duration::from_secs(3), ws_mid.next()).await {
+        Ok(Some(Ok(WsMessage::Close(Some(cf))))) => assert_eq!(u16::from(cf.code), 1000),
+        Ok(Some(Ok(WsMessage::Close(None)))) | Ok(None) | Ok(Some(Err(_))) => {}
+        Ok(Some(Ok(other))) => panic!("unexpected frame on superseded ws_mid: {other:?}"),
+        Err(_) => panic!("superseded ws_mid did not terminate promptly"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (hostname, last_user, agent_version): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT hostname, last_user, agent_version FROM devices WHERE id = $1")
+            .bind(device_id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(hostname, "LAPTOP-LIVE");
+    assert_eq!(last_user.as_deref(), Some("bob"));
+    assert_eq!(agent_version.as_deref(), Some("2.0.0"));
+
+    let _ = ws_new.close(None).await;
+}
+
+#[tokio::test]
+async fn revoke_with_oversized_reason_still_delivers_ws_close_4403() {
+    let (app, state, addr, _guard) = setup_server().await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+    let tok = create_enrollment_token(&app, &cookie, "Long Reason", Some(2), Some(24)).await;
+
+    let (sk, pk) = generate_keypair();
+    let enroll_res = enroll_device(
+        &app,
+        tok["token"].as_str().unwrap(),
+        "LAPTOP-LONG",
+        "BIOS-LNG|GUID-LNG",
+        &STANDARD.encode(pk.to_bytes()),
+    )
+    .await;
+    let device_id = Uuid::parse_str(body_json(enroll_res).await["device_id"].as_str().unwrap())
+        .unwrap();
+
+    let mut ws = connect_ws_and_auth(addr, device_id, &sk)
+        .await
+        .expect("ws auth");
+
+    // 240+ bytes with a multi-byte UTF-8 character straddling byte 123.
+    let long_reason = format!("{}🔒{}", "r".repeat(122), "x".repeat(120));
+    assert!(long_reason.len() > 200);
+
+    let revoke_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/admin/devices/{device_id}/revoke"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "reason": long_reason }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_res.status(), StatusCode::OK);
+
+    let mut got_4403 = false;
+    for _ in 0..3 {
+        let frame = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("expected live WS close on long revoke reason")
+            .expect("stream item")
+            .expect("ws ok");
+        match frame {
+            WsMessage::Close(Some(cf)) => {
+                assert_eq!(u16::from(cf.code), WS_CLOSE_REVOKED);
+                assert!(cf.reason.len() <= xentinel_server::ws_hub::MAX_WS_CLOSE_REASON_BYTES);
+                assert_eq!(cf.reason.len(), 122);
+                got_4403 = true;
+                break;
+            }
+            WsMessage::Text(_) => continue,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert!(got_4403, "expected WS close code 4403 even with >200-byte reason");
+
+    let stored_reason: Option<String> =
+        sqlx::query_scalar("SELECT revoked_reason FROM devices WHERE id = $1")
+            .bind(device_id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored_reason.as_deref(), Some(long_reason.as_str()));
+}
