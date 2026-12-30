@@ -247,6 +247,55 @@ pub fn persist_offline_message(
     queue.push(msg)
 }
 
+fn take_watchdog_rollback(
+    watchdog_outcome_rx: &mut Option<watch::Receiver<Option<UpdateOutcome>>>,
+) -> Option<AgentMessage> {
+    let maybe_outcome = watchdog_outcome_rx
+        .as_ref()
+        .and_then(|rx| rx.borrow().clone());
+    match maybe_outcome {
+        Some(UpdateOutcome::RolledBack { version, reason }) => {
+            *watchdog_outcome_rx = None;
+            Some(AgentMessage::UpdateStatus(UpdateStatus {
+                version,
+                state: UpdateState::RolledBack,
+                detail: Some(reason),
+                timestamp: Utc::now(),
+            }))
+        }
+        _ => None,
+    }
+}
+
+async fn finalize_rollback_after_ws_exit<T>(
+    ws_stop_tx: &watch::Sender<bool>,
+    ws_task: tokio::task::JoinHandle<T>,
+    watchdog_outcome_rx: &mut Option<watch::Receiver<Option<UpdateOutcome>>>,
+    mut pending_rollback_msg: Option<AgentMessage>,
+    mut exit_kind: RuntimeExit,
+    queue_dir: &std::path::Path,
+    queue_max_bytes: usize,
+) -> RuntimeExit {
+    let _ = ws_stop_tx.send(true);
+    let _ = ws_task.await;
+    // Re-check after ws_task exits so a rollback racing shutdown.changed() (or
+    // completing during shutdown) is never dropped and still exits with code 1.
+    if pending_rollback_msg.is_none() {
+        if let Some(msg) = take_watchdog_rollback(watchdog_outcome_rx) {
+            pending_rollback_msg = Some(msg);
+            exit_kind = RuntimeExit::RestartForUpdate;
+        }
+    }
+    // Persist rollback status strictly after ws_task exits so only one OfflineQueue
+    // writer ever touches `queue_dir` at a time.
+    if let Some(msg) = pending_rollback_msg {
+        if let Err(err) = persist_offline_message(queue_dir, queue_max_bytes, &msg) {
+            eprintln!("xentinel-service failed to persist rollback status: {err:#}");
+        }
+    }
+    exit_kind
+}
+
 /// Optional handle connecting an early-boot startup update watchdog (created
 /// before `HelperBridge` / `wait_for_ws_config`) into `run_agent_runtime`.
 pub struct StartupWatchdogHandle {
@@ -343,10 +392,17 @@ pub async fn run_agent_runtime(
     }
 
     while pending_rollback_msg.is_none() {
+        if *shutdown.borrow() {
+            break;
+        }
         let has_watchdog = watchdog_outcome_rx.is_some();
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    if let Some(msg) = take_watchdog_rollback(&mut watchdog_outcome_rx) {
+                        pending_rollback_msg = Some(msg);
+                        exit_kind = RuntimeExit::RestartForUpdate;
+                    }
                     break;
                 }
             }
@@ -524,17 +580,17 @@ pub async fn run_agent_runtime(
     if active.take().is_some() && bridge.is_connected() {
         let _ = bridge.send_command(&HelperCommand::StopCapture).await;
     }
-    let _ = ws_stop_tx.send(true);
     bridge.shutdown().await;
-    let _ = ws_task.await;
-    // Persist rollback status strictly after ws_task exits so only one OfflineQueue
-    // writer ever touches `queue_dir` at a time.
-    if let Some(msg) = pending_rollback_msg {
-        if let Err(err) = persist_offline_message(&queue_dir, queue_max_bytes, &msg) {
-            eprintln!("xentinel-service failed to persist rollback status: {err:#}");
-        }
-    }
-    Ok(exit_kind)
+    Ok(finalize_rollback_after_ws_exit(
+        &ws_stop_tx,
+        ws_task,
+        &mut watchdog_outcome_rx,
+        pending_rollback_msg,
+        exit_kind,
+        &queue_dir,
+        queue_max_bytes,
+    )
+    .await)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1175,6 +1231,102 @@ mod tests {
         let second = reopened.pop_front().unwrap().unwrap();
         assert!(matches!(first, AgentMessage::Error { code, .. } if code == "queued_before_rollback"));
         assert!(matches!(second, AgentMessage::UpdateStatus(st) if st.state == UpdateState::RolledBack));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_preserves_rollback_and_restart_exit_when_shutdown_races_watchdog() {
+        let dir = std::env::temp_dir().join(format!("xentinel-wd-race-{}", Uuid::new_v4()));
+        let queue_dir = dir.join("queue");
+        let (sk, _) = xentinel_protocol::auth::generate_keypair();
+        let cfg = WsLoopConfig {
+            server_url: "http://127.0.0.1:1".into(),
+            device_id: Uuid::new_v4(),
+            signing_key: sk,
+            agent_version: "0.2.0".into(),
+            queue_dir: queue_dir.clone(),
+            queue_max_bytes: DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
+            update_paths: UpdatePaths::from_dirs(dir.join("install"), &dir),
+        };
+        let (checkin_tx, _checkin_rx) = watch::channel(false);
+        let (outcome_tx, outcome_rx) = watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Case 1: both outcome_tx and shutdown_tx are already signaled before run_agent_runtime polls.
+        outcome_tx
+            .send(Some(UpdateOutcome::RolledBack {
+                version: "0.2.0".into(),
+                reason: "timeout raced shutdown".into(),
+            }))
+            .unwrap();
+        shutdown_tx.send(true).unwrap();
+
+        let mut bridge = HelperBridge::new(
+            format!(r"\\.\pipe\xentinel-unused-{}", Uuid::new_v4()),
+            crate::session_mgr::BridgeMode::ConsoleDev,
+            dir.join("no-helper.exe"),
+        );
+        let exit = run_agent_runtime(
+            cfg,
+            &mut bridge,
+            shutdown_rx,
+            Some(StartupWatchdogHandle {
+                checkin_tx,
+                outcome_rx,
+            }),
+        )
+        .await
+        .expect("run_agent_runtime exits cleanly");
+        assert_eq!(exit, RuntimeExit::RestartForUpdate);
+
+        let mut q = OfflineQueue::open(&queue_dir, DEFAULT_OFFLINE_QUEUE_MAX_BYTES).unwrap();
+        assert_eq!(q.len(), 1);
+        let msg = q.pop_front().unwrap().unwrap();
+        assert!(matches!(
+            msg,
+            AgentMessage::UpdateStatus(UpdateStatus {
+                ref version,
+                state: UpdateState::RolledBack,
+                ..
+            }) if version == "0.2.0"
+        ));
+
+        // Case 2: simulates shutdown.changed() winning select! before watchdog_outcome_rx.changed(),
+        // leaving pending_rollback_msg = None and exit_kind = Shutdown on loop break.
+        let (ws_stop_tx, mut ws_stop_rx) = watch::channel(false);
+        let ws_task = tokio::spawn(async move {
+            let _ = ws_stop_rx.changed().await;
+        });
+        let (outcome_tx2, outcome_rx2) = watch::channel(Some(UpdateOutcome::RolledBack {
+            version: "0.3.0".into(),
+            reason: "shutdown won select".into(),
+        }));
+        let mut opt_rx = Some(outcome_rx2);
+        let exit2 = finalize_rollback_after_ws_exit(
+            &ws_stop_tx,
+            ws_task,
+            &mut opt_rx,
+            None,
+            RuntimeExit::Shutdown,
+            &queue_dir,
+            DEFAULT_OFFLINE_QUEUE_MAX_BYTES,
+        )
+        .await;
+        drop(outcome_tx2);
+        assert_eq!(exit2, RuntimeExit::RestartForUpdate);
+
+        let mut q2 = OfflineQueue::open(&queue_dir, DEFAULT_OFFLINE_QUEUE_MAX_BYTES).unwrap();
+        assert_eq!(q2.len(), 1);
+        let msg2 = q2.pop_front().unwrap().unwrap();
+        assert!(matches!(
+            msg2,
+            AgentMessage::UpdateStatus(UpdateStatus {
+                ref version,
+                state: UpdateState::RolledBack,
+                ..
+            }) if version == "0.3.0"
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
