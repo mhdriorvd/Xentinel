@@ -1,0 +1,8 @@
+# Ensure SQLx migrations and Linux deployment files always use LF on every OS
+# (sqlx::migrate! hashes exact file bytes; CRLF checkout on Windows causes VersionMismatch).
+*.sql text eol=lf
+Dockerfile* text eol=lf
+Caddyfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
