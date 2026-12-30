@@ -1,0 +1,36 @@
+# Global Caddy configuration for automatic Let's Encrypt HTTPS/WSS.
+{
+	email {$ACME_EMAIL}
+}
+
+{$XENTINEL_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	request_body {
+		max_size 25MB
+	}
+
+	# Agent and Admin WebSocket relays: disable buffering for low-latency remote frames.
+	handle /ws/* {
+		reverse_proxy xentinel-server:8080 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy xentinel-server:8080
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

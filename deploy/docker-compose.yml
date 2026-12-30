@@ -1,0 +1,94 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-xentinel}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required in deploy/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in deploy/.env}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - max_connections=100
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    mem_limit: 1024m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-xentinel} -d ${POSTGRES_DB:-xentinel}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - xentinel
+
+  xentinel-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    image: xentinel-server:phase1
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:?POSTGRES_USER is required in deploy/.env}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in deploy/.env}@postgres:5432/${POSTGRES_DB:-xentinel}
+      XENTINEL_BIND_ADDR: 0.0.0.0:8080
+      XENTINEL_COOKIE_SECURE: "true"
+      XENTINEL_WEB_DIST: /app/web/dist
+      XENTINEL_RELEASES_DIR: /var/lib/xentinel/releases
+      XENTINEL_INIT_ADMIN_EMAIL: ${XENTINEL_INIT_ADMIN_EMAIL:-}
+      XENTINEL_INIT_ADMIN_PASSWORD: ${XENTINEL_INIT_ADMIN_PASSWORD:-}
+      XENTINEL_INIT_ADMIN_NAME: ${XENTINEL_INIT_ADMIN_NAME:-Super Admin}
+    volumes:
+      - releases:/var/lib/xentinel/releases
+    expose:
+      - "8080"
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - xentinel
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      xentinel-server:
+        condition: service_healthy
+    environment:
+      XENTINEL_DOMAIN: ${XENTINEL_DOMAIN:?XENTINEL_DOMAIN is required in deploy/.env}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required in deploy/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 512m
+    networks:
+      - xentinel
+
+volumes:
+  pgdata:
+  releases:
+  caddy_data:
+  caddy_config:
+
+networks:
+  xentinel:
+    driver: bridge

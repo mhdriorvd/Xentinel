@@ -1,0 +1,46 @@
+# Stage 1: Build Cobalt Command SPA (web/dist/)
+FROM node:22-bookworm-slim AS web-builder
+WORKDIR /src/web
+
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build xentinel-server for Linux (x86_64/arm64)
+# Only server + protocol crates are copied because service + helper are Windows-only.
+FROM rust:1-bookworm AS rust-builder
+WORKDIR /src
+
+COPY Cargo.lock ./
+COPY crates/xentinel-protocol ./crates/xentinel-protocol
+COPY crates/xentinel-server ./crates/xentinel-server
+
+RUN printf '[workspace]\nresolver = "2"\nmembers = ["crates/xentinel-protocol", "crates/xentinel-server"]\n' > Cargo.toml \
+    && cargo build --release -p xentinel-server
+
+# Stage 3: Minimal production runtime image
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system xentinel \
+    && useradd --system --gid xentinel --home /var/lib/xentinel --shell /usr/sbin/nologin xentinel \
+    && mkdir -p /var/lib/xentinel/releases /app/web/dist \
+    && chown -R xentinel:xentinel /var/lib/xentinel
+
+COPY --from=rust-builder /src/target/release/xentinel-server /usr/local/bin/xentinel-server
+COPY --from=web-builder /src/web/dist /app/web/dist
+
+WORKDIR /app
+USER xentinel
+
+ENV XENTINEL_BIND_ADDR=0.0.0.0:8080 \
+    XENTINEL_COOKIE_SECURE=true \
+    XENTINEL_WEB_DIST=/app/web/dist \
+    XENTINEL_RELEASES_DIR=/var/lib/xentinel/releases
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/xentinel-server"]
