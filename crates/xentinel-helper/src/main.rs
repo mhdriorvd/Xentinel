@@ -20,7 +20,7 @@ use xentinel_protocol::frames::{
     decode_input_event, encode_tile_frame, RemoteInputEvent, PACKET_TAG_INPUT_EVENT,
     PACKET_TAG_TILE_FRAME,
 };
-use xentinel_protocol::messages::{QualityPreset, RemoteMode, SpecialKey};
+use xentinel_protocol::messages::{MonitorInfo, QualityPreset, RemoteMode, SpecialKey};
 
 const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\xentinel-ipc";
 const MAX_IPC_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -38,24 +38,13 @@ const CMD_CHANNEL_CAP: usize = 64;
 const CTRL_CHANNEL_CAP: usize = 32;
 const FRAME_CHANNEL_CAP: usize = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct MonitorInfo {
-    id: u8,
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-}
-
-impl From<MonitorRect> for MonitorInfo {
-    fn from(m: MonitorRect) -> Self {
-        Self {
-            id: m.id,
-            left: m.left,
-            top: m.top,
-            width: m.width,
-            height: m.height,
-        }
+fn monitor_info_from_rect(m: MonitorRect) -> MonitorInfo {
+    MonitorInfo {
+        id: m.id,
+        left: m.left,
+        top: m.top,
+        width: m.width,
+        height: m.height,
     }
 }
 
@@ -476,6 +465,18 @@ impl HelperState {
                         self.monitors = fresh;
                     }
                 }
+                send_ctrl_event(
+                    ctrl_tx,
+                    &HelperEvent::Monitors {
+                        monitors: self
+                            .monitors
+                            .iter()
+                            .copied()
+                            .map(monitor_info_from_rect)
+                            .collect(),
+                    },
+                )
+                .await?;
                 let Some(mon) = select_monitor(&self.monitors, monitor_id) else {
                     send_ctrl_event(
                         ctrl_tx,
@@ -718,7 +719,12 @@ async fn run_pipe_client(pipe_name: &str) -> Result<()> {
     send_ctrl_event(
         &ctrl_tx,
         &HelperEvent::Monitors {
-            monitors: state.monitors.iter().copied().map(MonitorInfo::from).collect(),
+            monitors: state
+                .monitors
+                .iter()
+                .copied()
+                .map(monitor_info_from_rect)
+                .collect(),
         },
     )
     .await?;

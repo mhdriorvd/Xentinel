@@ -233,6 +233,8 @@ export function AuditLogPage() {
 export function SettingsPage() {
   const { user } = useAuth();
   const isSuperAdmin = user?.role === "SuperAdmin";
+  const canManageTokens =
+    user?.role === "SuperAdmin" || user?.role === "ItOperator";
 
   const [tokens, setTokens] = useState<EnrollmentToken[]>([]);
   const [tokensState, setTokensState] = useState<"loading" | "ready" | "error">("loading");
@@ -263,6 +265,7 @@ export function SettingsPage() {
   const [userFormError, setUserFormError] = useState<string | null>(null);
 
   const loadTokens = useCallback(async () => {
+    if (!canManageTokens) return;
     setTokensState("loading");
     setTokensError(null);
     try {
@@ -277,7 +280,7 @@ export function SettingsPage() {
       );
       setTokensState("error");
     }
-  }, []);
+  }, [canManageTokens]);
 
   const loadUsers = useCallback(async () => {
     if (!isSuperAdmin) return;
@@ -296,11 +299,13 @@ export function SettingsPage() {
   }, [isSuperAdmin]);
 
   useEffect(() => {
-    void loadTokens();
+    if (canManageTokens) {
+      void loadTokens();
+    }
     if (isSuperAdmin) {
       void loadUsers();
     }
-  }, [isSuperAdmin, loadTokens, loadUsers]);
+  }, [canManageTokens, isSuperAdmin, loadTokens, loadUsers]);
 
   async function handleCreateToken(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -431,39 +436,66 @@ export function SettingsPage() {
               Agen menghapus token lokal setelah perangkat memperoleh kunci Ed25519 unik.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => void loadTokens()}
-            >
-              <ArrowClockwise size={14} weight="regular" aria-hidden="true" />
-              <span>Refresh</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => {
-                setTokenFormError(null);
-                setCreatedToken(null);
-                setCopiedToken(false);
-                setCreateTokenOpen(true);
-              }}
-            >
-              <Plus size={14} weight="regular" aria-hidden="true" />
-              <span>Buat Token</span>
-            </button>
-          </div>
+          {canManageTokens && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void loadTokens()}
+              >
+                <ArrowClockwise size={14} weight="regular" aria-hidden="true" />
+                <span>Refresh</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setTokenFormError(null);
+                  setCreatedToken(null);
+                  setCopiedToken(false);
+                  setCreateTokenOpen(true);
+                }}
+              >
+                <Plus size={14} weight="regular" aria-hidden="true" />
+                <span>Buat Token</span>
+              </button>
+            </div>
+          )}
         </div>
 
-        {tokensState === "loading" && (
-          <DataState
-            variant="loading"
-            title="Memuat daftar Enrollment Token..."
-            rows={3}
-            compact
-          />
-        )}
+        {!canManageTokens ? (
+          <div className="p-6 flex items-start gap-3">
+            <ShieldWarning
+              size={20}
+              weight="regular"
+              aria-hidden="true"
+              style={{ color: "var(--color-warning)", flexShrink: 0 }}
+            />
+            <div>
+              <p
+                className="fs-3 font-medium m-0"
+                style={{ color: "var(--color-foreground)" }}
+              >
+                Akses terbatas untuk SuperAdmin dan ItOperator.
+              </p>
+              <p
+                className="fs-2 m-0 mt-1"
+                style={{ color: "var(--color-muted-foreground)" }}
+              >
+                Akun Anda saat ini menggunakan role {user?.role ?? "-"}. Hubungi SuperAdmin atau ItOperator untuk mengelola Enrollment Token.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <>
+            {tokensState === "loading" && (
+              <DataState
+                variant="loading"
+                title="Memuat daftar Enrollment Token..."
+                rows={3}
+                compact
+              />
+            )}
 
         {tokensState === "error" && (
           <DataState
@@ -556,6 +588,8 @@ export function SettingsPage() {
               </tbody>
             </table>
           </div>
+        )}
+          </>
         )}
       </section>
 

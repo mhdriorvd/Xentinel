@@ -697,6 +697,16 @@ async fn handle_agent_socket(
                         )
                         .await;
                     }
+                    AgentMessage::Monitors { monitors } => {
+                        let payload = serde_json::json!({
+                            "type": "monitors",
+                            "monitors": monitors,
+                        })
+                        .to_string();
+                        state
+                            .hub
+                            .forward_remote_event(device_id, conn_id, None, payload);
+                    }
                     AgentMessage::CaptureStopped { session_id, reason } => {
                         let payload = serde_json::json!({
                             "type": "capture_stopped",
@@ -713,16 +723,20 @@ async fn handle_agent_socket(
                             let (parsed_ver, reason) = parse_update_error_message(&message);
                             let valid_ver = parsed_ver
                                 .filter(|v| crate::validate_release_version(v).is_ok());
-                            let recorded_ver = db::record_device_update_failure(
-                                state.db.pool(),
-                                device_id,
-                                valid_ver.as_deref(),
-                                reason,
-                            )
-                            .await
-                            .ok()
-                            .flatten()
-                            .or(valid_ver);
+                            let recorded_ver = if let Some(ref ver) = valid_ver {
+                                db::record_device_update_failure(
+                                    state.db.pool(),
+                                    device_id,
+                                    Some(ver.as_str()),
+                                    reason,
+                                )
+                                .await
+                                .ok()
+                                .flatten()
+                                .or_else(|| Some(ver.clone()))
+                            } else {
+                                None
+                            };
                             let _ = db::append_audit_log(
                                 state.db.pool(),
                                 db::NewAuditLog {
@@ -744,7 +758,7 @@ async fn handle_agent_socket(
                             .await;
                         }
                         let payload = serde_json::json!({
-                            "type": "agent_error",
+                            "type": "error",
                             "code": code,
                             "message": message,
                         })

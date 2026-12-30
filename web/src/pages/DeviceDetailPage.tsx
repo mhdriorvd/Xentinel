@@ -8,11 +8,13 @@ import {
   TerminalWindow,
   ArrowClockwise,
   Play,
+  ShieldWarning,
 } from "@phosphor-icons/react";
 import { api, type Device, type ShellJob } from "../api/client";
 import { DataState } from "../components/DataState";
 import { Modal } from "../components/Modal";
 import { StatusDot } from "../components/StatusDot";
+import { useAuth } from "../context/AuthContext";
 import {
   formatLastSeen,
   formatRamMb,
@@ -27,6 +29,8 @@ function shellStatusBadge(status: ShellJob["status"]): string {
 }
 
 export function DeviceDetailPage() {
+  const { user } = useAuth();
+  const isAuditor = user?.role === "Auditor";
   const { id } = useParams<{ id: string }>();
 
   const [device, setDevice] = useState<Device | null>(null);
@@ -229,6 +233,9 @@ export function DeviceDetailPage() {
     );
   }
 
+  const isOffline = device.status === "offline";
+  const shellDisabled = device.revoked || isOffline || isAuditor || runningShell;
+
   return (
     <div className="flex flex-col gap-6 max-w-6xl w-full">
       <div className="flex flex-col gap-3">
@@ -271,7 +278,12 @@ export function DeviceDetailPage() {
             <button
               type="button"
               className="btn btn-destructive"
-              disabled={device.revoked}
+              disabled={device.revoked || isAuditor}
+              title={
+                isAuditor
+                  ? "Role Auditor hanya memiliki akses baca."
+                  : undefined
+              }
               onClick={() => {
                 setRevokeError(null);
                 setRevokeOpen(true);
@@ -434,7 +446,28 @@ export function DeviceDetailPage() {
           className="p-5 flex flex-col gap-4"
           style={{ borderBottom: "1px solid var(--color-border)" }}
         >
-          {(device.revoked || device.status === "offline") && (
+          {isAuditor && (
+            <div
+              className="p-3 rounded-md fs-2 flex items-start gap-2.5"
+              style={{
+                backgroundColor: "var(--color-surface-subtle)",
+                border: "1px solid var(--color-border)",
+                color: "var(--color-foreground)",
+              }}
+            >
+              <ShieldWarning
+                size={18}
+                weight="regular"
+                aria-hidden="true"
+                style={{ color: "var(--color-warning)", flexShrink: 0 }}
+              />
+              <span>
+                Akses baca saja untuk role Auditor. Eksekusi One-Shot PowerShell dan Revoke Device dinonaktifkan.
+              </span>
+            </div>
+          )}
+
+          {!isAuditor && (device.revoked || isOffline) && (
             <div
               className="p-3 rounded-md fs-2"
               style={{
@@ -444,7 +477,7 @@ export function DeviceDetailPage() {
             >
               {device.revoked
                 ? "Perangkat sudah di-revoke. Command baru tidak akan dieksekusi oleh agen."
-                : "Perangkat sedang offline. Command akan menunggu hingga perangkat terhubung kembali atau melewati batas waktu."}
+                : "Perangkat sedang offline. Perangkat harus online untuk menjalankan One-Shot PowerShell."}
             </div>
           )}
 
@@ -474,6 +507,7 @@ export function DeviceDetailPage() {
                 id="shell-type"
                 className="input-field w-40"
                 value={shellType}
+                disabled={isAuditor}
                 onChange={(e) =>
                   setShellType(
                     e.target.value === "cmd" ? "cmd" : "powershell"
@@ -500,6 +534,7 @@ export function DeviceDetailPage() {
                 max={300}
                 className="input-field font-mono-tabular w-32"
                 value={timeoutSecs}
+                disabled={isAuditor}
                 onChange={(e) => setTimeoutSecs(e.target.value)}
               />
             </div>
@@ -520,7 +555,7 @@ export function DeviceDetailPage() {
               placeholder="Contoh: Get-Service WinDefend | Select-Object Name, Status"
               value={command}
               onChange={(e) => setCommand(e.target.value)}
-              disabled={device.revoked || runningShell}
+              disabled={shellDisabled}
             />
           </div>
 
@@ -528,7 +563,7 @@ export function DeviceDetailPage() {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={device.revoked || runningShell}
+              disabled={shellDisabled}
             >
               <Play size={14} weight="regular" aria-hidden="true" />
               <span>

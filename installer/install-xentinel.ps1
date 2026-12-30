@@ -231,20 +231,59 @@ New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 Copy-Item -LiteralPath $serviceSrc -Destination (Join-Path $InstallDir $ServiceExeName) -Force
 Copy-Item -LiteralPath $helperSrc -Destination (Join-Path $InstallDir $HelperExeName) -Force
 
+function Set-ProtectedAdminOnlyAcl {
+    param([string]$Path)
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+
+    $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
+    $propagate = [System.Security.AccessControl.PropagationFlags]::None
+    $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+    foreach ($sidValue in @("S-1-5-18", "S-1-5-32-544")) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $inherit, $propagate, $allow)
+        $acl.AddAccessRule($rule)
+    }
+
+    Set-Acl -LiteralPath $Path -AclObject $acl
+
+    $verifyAcl = Get-Acl -LiteralPath $Path
+    $allowedSids = @("S-1-5-18", "S-1-5-32-544")
+    $unexpected = @($verifyAcl.Access | Where-Object {
+        $sidStr = try {
+            $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $_.IdentityReference.Value
+        }
+        $allowedSids -notcontains $sidStr
+    })
+    if ($unexpected.Count -gt 0) {
+        $desc = ($unexpected | ForEach-Object { "$($_.IdentityReference):$($_.FileSystemRights)" }) -join ", "
+        throw "Failed to clear unexpected ACEs on $Path. Remaining: $desc"
+    }
+}
+
 # 6. Create and lock C:\ProgramData\Xentinel to SYSTEM and Administrators only.
-#    Using well-known SIDs keeps the DACL locale-independent across Windows languages:
-#    *S-1-5-18 = SYSTEM, *S-1-5-32-544 = BUILTIN\Administrators.
+#    Replaces the entire DACL via DirectorySecurity so pre-existing explicit
+#    non-inherited ACEs cannot survive. Well-known SIDs stay locale-independent:
+#    S-1-5-18 = SYSTEM, S-1-5-32-544 = BUILTIN\Administrators.
 Write-Step "Securing $DataDir with SYSTEM and Administrators-only ACL..."
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-& icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "icacls.exe failed on $DataDir with exit code $LASTEXITCODE."
-}
+Set-ProtectedAdminOnlyAcl -Path $DataDir
 
 # 7. Write config.json atomically (UTF-8 without BOM) unless preserving an enrolled device.
 if ($preserveExistingConfig) {
     Write-Step "Existing enrolled config.json found with device_id; preserving it (use -ForceReenroll to replace)."
 } else {
+    if ($ForceReenroll) {
+        $deviceKeyPath = Join-Path $DataDir "device.key"
+        if (Test-Path -LiteralPath $deviceKeyPath -PathType Leaf) {
+            Write-Step "Removing existing device.key for -ForceReenroll key rotation..."
+            Remove-Item -LiteralPath $deviceKeyPath -Force
+        }
+    }
     Write-Step "Writing initial enrollment config to $ConfigPath..."
     $configObject = [ordered]@{
         server_url       = $cfg.ServerUrl

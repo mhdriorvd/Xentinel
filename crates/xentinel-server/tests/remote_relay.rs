@@ -975,4 +975,110 @@ async fn shell_job_completion_enforces_combined_2mib_cap() {
     assert!(truncated);
 }
 
+#[tokio::test]
+async fn monitors_and_agent_error_messages_relay_to_admin_remote_ws() {
+    use xentinel_protocol::messages::MonitorInfo;
+
+    let (app, state, addr, _guard) = setup_server(None).await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+    let (device_id, sk) = enroll_mock_device(&app, &cookie, "LAPTOP-MON-1").await;
+    let mut agent_ws = connect_agent_ws(addr, device_id, &sk).await;
+
+    let mut admin_ws = connect_admin_remote(addr, device_id, "live", &cookie)
+        .await
+        .expect("admin remote ws upgrade");
+
+    // Consume StartCapture & session_ready.
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), admin_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Send AgentMessage::Monitors matching remoteProtocol.ts MonitorInfo fields.
+    let mons_msg = AgentMessage::Monitors {
+        monitors: vec![
+            MonitorInfo {
+                id: 0,
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorInfo {
+                id: 1,
+                left: 1920,
+                top: 0,
+                width: 1280,
+                height: 720,
+            },
+        ],
+    };
+    agent_ws
+        .send(WsMessage::Text(serde_json::to_string(&mons_msg).unwrap().into()))
+        .await
+        .unwrap();
+
+    let mons_frame = tokio::time::timeout(Duration::from_secs(2), admin_ws.next())
+        .await
+        .expect("admin receives monitors event")
+        .unwrap()
+        .unwrap();
+    let mons_json: Value = match mons_frame {
+        WsMessage::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected text monitors event, got {other:?}"),
+    };
+    assert_eq!(
+        mons_json,
+        json!({
+            "type": "monitors",
+            "monitors": [
+                { "id": 0, "left": 0, "top": 0, "width": 1920, "height": 1080 },
+                { "id": 1, "left": 1920, "top": 0, "width": 1280, "height": 720 }
+            ]
+        })
+    );
+
+    // Send AgentMessage::Error -> relayed with type="error" (not "agent_error").
+    let err_msg = AgentMessage::Error {
+        code: "helper_error".into(),
+        message: "capture failed: access lost".into(),
+    };
+    agent_ws
+        .send(WsMessage::Text(serde_json::to_string(&err_msg).unwrap().into()))
+        .await
+        .unwrap();
+
+    let err_frame = tokio::time::timeout(Duration::from_secs(2), admin_ws.next())
+        .await
+        .expect("admin receives error event")
+        .unwrap()
+        .unwrap();
+    let err_json: Value = match err_frame {
+        WsMessage::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected text error event, got {other:?}"),
+    };
+    assert_eq!(
+        err_json,
+        json!({
+            "type": "error",
+            "code": "helper_error",
+            "message": "capture failed: access lost"
+        })
+    );
+
+    let _ = admin_ws.close(None).await;
+    let _ = agent_ws.close(None).await;
+}
+
 

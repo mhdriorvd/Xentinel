@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State};
 use axum::http::header::SET_COOKIE;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -1056,15 +1057,28 @@ async fn list_releases_handler(
     Ok(Json(out))
 }
 
+struct SuperAdminUser(AuthAdmin);
+
+impl FromRequestParts<AppState> for SuperAdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let admin = AuthAdmin::from_request_parts(parts, state).await?;
+        require_role(&admin, &[AdminRole::SuperAdmin])?;
+        Ok(Self(admin))
+    }
+}
+
 async fn upload_release_handler(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    admin: AuthAdmin,
+    SuperAdminUser(admin): SuperAdminUser,
     Json(payload): Json<UploadReleaseRequest>,
 ) -> Result<(StatusCode, Json<AgentReleaseResponse>), ApiError> {
-    require_role(&admin, &[AdminRole::SuperAdmin])?;
-
     let version = payload.version.trim();
     validate_release_version(version).map_err(ApiError::bad_request)?;
 
@@ -1202,11 +1216,10 @@ async fn rollout_release_handler(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    admin: AuthAdmin,
+    SuperAdminUser(admin): SuperAdminUser,
     Path(version): Path<String>,
     Json(payload): Json<RolloutReleaseRequest>,
 ) -> Result<Json<AgentReleaseResponse>, ApiError> {
-    require_role(&admin, &[AdminRole::SuperAdmin])?;
     validate_release_version(&version).map_err(ApiError::bad_request)?;
 
     let target = payload.target.trim().to_ascii_lowercase();

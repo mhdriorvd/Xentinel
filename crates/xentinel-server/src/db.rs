@@ -1058,7 +1058,10 @@ pub async fn prepare_release_rollout(
     let next_channel = if target_all { "stable" } else { "canary" };
 
     let updated = sqlx::query_scalar::<_, String>(
-        "UPDATE agent_releases SET channel = $2 WHERE version = $1 RETURNING version",
+        "UPDATE agent_releases
+         SET channel = CASE WHEN channel = 'stable' THEN 'stable' ELSE $2 END
+         WHERE version = $1
+         RETURNING version",
     )
     .bind(version)
     .bind(next_channel)
@@ -1134,7 +1137,7 @@ pub async fn record_device_update_status(
     version: &str,
     state: xentinel_protocol::messages::UpdateState,
     detail: Option<&str>,
-    updated_at: DateTime<Utc>,
+    _updated_at: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let release_exists =
@@ -1146,21 +1149,29 @@ pub async fn record_device_update_status(
         return Ok(false);
     }
 
-    sqlx::query(
+    let res = sqlx::query(
         "INSERT INTO device_update_status (device_id, version, state, detail, updated_at)
-         VALUES ($1, $2, $3, $4, $5)
+         VALUES ($1, $2, $3, $4, NOW())
          ON CONFLICT (device_id, version) DO UPDATE SET
             state = EXCLUDED.state,
             detail = EXCLUDED.detail,
-            updated_at = EXCLUDED.updated_at",
+            updated_at = NOW()
+         WHERE NOT (
+            device_update_status.state = 'updated'
+            AND EXCLUDED.state IN ('pending', 'downloading')
+         )",
     )
     .bind(device_id)
     .bind(version)
     .bind(update_state_to_db(state))
     .bind(detail)
-    .bind(updated_at)
     .execute(&mut *tx)
     .await?;
+
+    if res.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
 
     if state == xentinel_protocol::messages::UpdateState::Updated {
         sqlx::query(
@@ -1176,71 +1187,64 @@ pub async fn record_device_update_status(
     Ok(true)
 }
 
-/// Returns the latest queued release for `device_id` whose update has not failed.
-/// Entries marked `failed:...` are skipped on reconnect to prevent retry loops;
-/// an explicit admin rollout resets `detail` to `'queued for rollout'`.
+/// Returns the latest release row for `device_id` ONLY if it is still `pending`
+/// and has not failed. Prevents falling back to an older `pending` release once
+/// a newer release has failed or succeeded.
 pub async fn find_pending_release_for_device(
     pool: &PgPool,
     device_id: Uuid,
 ) -> Result<Option<AgentReleaseRow>, sqlx::Error> {
     sqlx::query_as::<_, AgentReleaseRow>(
-        "SELECT r.version, r.sha256, r.size_bytes, r.signature_b64, r.channel, r.file_path,
-                a.email AS created_by, r.created_at
-         FROM device_update_status s
-         INNER JOIN agent_releases r ON r.version = s.version
-         LEFT JOIN admins a ON a.id = r.created_by
-         WHERE s.device_id = $1
-           AND s.state = 'pending'
-           AND (s.detail IS NULL OR s.detail NOT LIKE 'failed:%')
-         ORDER BY r.created_at DESC
-         LIMIT 1",
+        "WITH latest AS (
+            SELECT r.version, r.sha256, r.size_bytes, r.signature_b64, r.channel, r.file_path,
+                   a.email AS created_by, r.created_at, s.state, s.detail
+            FROM device_update_status s
+            INNER JOIN agent_releases r ON r.version = s.version
+            LEFT JOIN admins a ON a.id = r.created_by
+            WHERE s.device_id = $1
+            ORDER BY r.created_at DESC
+            LIMIT 1
+         )
+         SELECT version, sha256, size_bytes, signature_b64, channel, file_path, created_by, created_at
+         FROM latest
+         WHERE state = 'pending'
+           AND (detail IS NULL OR detail NOT LIKE 'failed:%')",
     )
     .bind(device_id)
     .fetch_optional(pool)
     .await
 }
 
-/// Records an update download/verification failure so `device_update_status`
-/// does not remain stuck at `downloading`. Resets `state` to `'pending'` with
-/// a `failed:` detail prefix so admins see the reason without triggering
-/// infinite reconnect retries.
+/// Records an update download/verification failure for a specific validated
+/// version so `device_update_status` does not remain stuck at `downloading`.
+/// When `version` is `None`, skips mutating DB rows so unrelated active
+/// downloads are never corrupted.
 pub async fn record_device_update_failure(
     pool: &PgPool,
     device_id: Uuid,
     version: Option<&str>,
     reason: &str,
 ) -> Result<Option<String>, sqlx::Error> {
+    let Some(ver) = version else {
+        return Ok(None);
+    };
     let detail = format!("failed: {reason}");
-    if let Some(ver) = version {
-        let updated = sqlx::query_scalar::<_, String>(
-            "INSERT INTO device_update_status (device_id, version, state, detail, updated_at)
-             SELECT $1, r.version, 'pending', $3, NOW()
-             FROM agent_releases r
-             WHERE r.version = $2
-             ON CONFLICT (device_id, version) DO UPDATE SET
-                state = 'pending',
-                detail = EXCLUDED.detail,
-                updated_at = NOW()
-             WHERE device_update_status.state <> 'updated'
-             RETURNING version",
-        )
-        .bind(device_id)
-        .bind(ver)
-        .bind(&detail)
-        .fetch_optional(pool)
-        .await?;
-        Ok(updated)
-    } else {
-        let updated = sqlx::query_scalar::<_, String>(
-            "UPDATE device_update_status
-             SET state = 'pending', detail = $2, updated_at = NOW()
-             WHERE device_id = $1 AND state = 'downloading'
-             RETURNING version",
-        )
-        .bind(device_id)
-        .bind(&detail)
-        .fetch_optional(pool)
-        .await?;
-        Ok(updated)
-    }
+    let updated = sqlx::query_scalar::<_, String>(
+        "INSERT INTO device_update_status (device_id, version, state, detail, updated_at)
+         SELECT $1, r.version, 'pending', $3, NOW()
+         FROM agent_releases r
+         WHERE r.version = $2
+         ON CONFLICT (device_id, version) DO UPDATE SET
+            state = 'pending',
+            detail = EXCLUDED.detail,
+            updated_at = NOW()
+         WHERE device_update_status.state <> 'updated'
+         RETURNING version",
+    )
+    .bind(device_id)
+    .bind(ver)
+    .bind(&detail)
+    .fetch_optional(pool)
+    .await?;
+    Ok(updated)
 }

@@ -16,8 +16,8 @@ use uuid::Uuid;
 use xentinel_protocol::auth::{sign_bytes, SigningKey};
 use xentinel_protocol::frames::{decode_input_event, RemoteInputEvent};
 use xentinel_protocol::messages::{
-    AgentMessage, QualityPreset, RemoteMode, ServerMessage, ShellResult, SpecialKey, UpdateState,
-    UpdateStatus,
+    AgentMessage, MonitorInfo, QualityPreset, RemoteMode, ServerMessage, ShellResult, SpecialKey,
+    UpdateState, UpdateStatus,
 };
 
 use crate::inventory::{collect_hardware_inventory, current_console_user};
@@ -76,6 +76,12 @@ impl OfflineQueue {
         {
             let entry = entry?;
             let path = entry.path();
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.starts_with('.') && path.extension().and_then(|e| e.to_str()) == Some("tmp")
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
             if path.extension().and_then(|e| e.to_str()) != Some("msg") {
                 continue;
             }
@@ -139,26 +145,59 @@ impl OfflineQueue {
         Ok(())
     }
 
-    pub fn peek(&self) -> Result<Option<AgentMessage>> {
-        let Some(front) = self.entries.front() else {
-            return Ok(None);
-        };
-        let bytes = std::fs::read(&front.path)
-            .with_context(|| format!("read queued message {}", front.path.display()))?;
-        let msg = serde_json::from_slice(&bytes).context("deserialize queued message")?;
-        Ok(Some(msg))
+    pub fn peek(&mut self) -> Result<Option<AgentMessage>> {
+        while let Some(front) = self.entries.front() {
+            let bytes = match std::fs::read(&front.path) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "xentinel-service offline queue dropping unreadable entry {}: {err}",
+                        front.path.display()
+                    );
+                    self.drop_oldest();
+                    continue;
+                }
+            };
+            match serde_json::from_slice::<AgentMessage>(&bytes) {
+                Ok(msg) => return Ok(Some(msg)),
+                Err(err) => {
+                    eprintln!(
+                        "xentinel-service offline queue dropping corrupt entry {}: {err}",
+                        front.path.display()
+                    );
+                    self.drop_oldest();
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn pop_front(&mut self) -> Result<Option<AgentMessage>> {
-        let Some(front) = self.entries.pop_front() else {
-            return Ok(None);
-        };
-        self.total_bytes = self.total_bytes.saturating_sub(front.len);
-        let bytes = std::fs::read(&front.path)
-            .with_context(|| format!("read queued message {}", front.path.display()))?;
-        let _ = std::fs::remove_file(&front.path);
-        let msg = serde_json::from_slice(&bytes).context("deserialize queued message")?;
-        Ok(Some(msg))
+        while let Some(front) = self.entries.pop_front() {
+            self.total_bytes = self.total_bytes.saturating_sub(front.len);
+            let bytes = match std::fs::read(&front.path) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "xentinel-service offline queue dropping unreadable entry {}: {err}",
+                        front.path.display()
+                    );
+                    let _ = std::fs::remove_file(&front.path);
+                    continue;
+                }
+            };
+            let _ = std::fs::remove_file(&front.path);
+            match serde_json::from_slice::<AgentMessage>(&bytes) {
+                Ok(msg) => return Ok(Some(msg)),
+                Err(err) => {
+                    eprintln!(
+                        "xentinel-service offline queue dropping corrupt entry {}: {err}",
+                        front.path.display()
+                    );
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn len(&self) -> usize {
@@ -362,6 +401,7 @@ pub async fn run_agent_runtime(
     inventory_timer.reset();
 
     let mut active: Option<ActiveRemoteSession> = None;
+    let mut cached_monitors: Vec<MonitorInfo> = Vec::new();
     let mut exit_kind = RuntimeExit::Shutdown;
     let mut pending_rollback_msg: Option<AgentMessage> = None;
 
@@ -490,6 +530,7 @@ pub async fn run_agent_runtime(
                             msg,
                             bridge,
                             &mut active,
+                            &cached_monitors,
                             &outbound_tx,
                             &server_url,
                             &agent_version,
@@ -535,6 +576,10 @@ pub async fn run_agent_runtime(
                         if active.is_some() {
                             let _ = outbound_binary_tx.try_send(raw);
                         }
+                    }
+                    Ok(HelperEvent::Monitors { monitors }) => {
+                        cached_monitors = monitors.clone();
+                        let _ = outbound_tx.try_send(AgentMessage::Monitors { monitors });
                     }
                     Ok(HelperEvent::CaptureStopped { reason }) => {
                         if let Some(s) = active.take() {
@@ -598,6 +643,7 @@ async fn handle_server_message(
     msg: ServerMessage,
     bridge: &mut HelperBridge,
     active: &mut Option<ActiveRemoteSession>,
+    cached_monitors: &[MonitorInfo],
     outbound_tx: &mpsc::Sender<AgentMessage>,
     server_url: &str,
     agent_version: &str,
@@ -627,6 +673,11 @@ async fn handle_server_message(
                 monitor_id,
                 quality,
             });
+            if !cached_monitors.is_empty() {
+                let _ = outbound_tx.try_send(AgentMessage::Monitors {
+                    monitors: cached_monitors.to_vec(),
+                });
+            }
             if let Err(err) = bridge
                 .send_command(&HelperCommand::StartCapture {
                     monitor_id,
@@ -1172,6 +1223,54 @@ mod tests {
         }
         assert!(saw_stop, "StopCapture was dropped");
         assert!(saw_disc, "Disconnected was dropped");
+    }
+
+    #[test]
+    fn offline_queue_prunes_stale_tmp_and_skips_corrupt_msg_entries() {
+        let dir = std::env::temp_dir().join(format!("xentinel-q-corrupt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stale_tmp = dir.join(".00000000000000000001.tmp");
+        let corrupt_peek = dir.join("00000000000000000001.msg");
+        let valid_after_peek = dir.join("00000000000000000002.msg");
+        let corrupt_pop = dir.join("00000000000000000003.msg");
+        let valid_after_pop = dir.join("00000000000000000004.msg");
+
+        std::fs::write(&stale_tmp, b"partial-write").unwrap();
+        std::fs::write(&corrupt_peek, b"{truncated-json").unwrap();
+        let msg_a = AgentMessage::Error {
+            code: "ok_a".into(),
+            message: "valid-a".into(),
+        };
+        let msg_b = AgentMessage::Error {
+            code: "ok_b".into(),
+            message: "valid-b".into(),
+        };
+        std::fs::write(&valid_after_peek, serde_json::to_vec(&msg_a).unwrap()).unwrap();
+        std::fs::write(&corrupt_pop, b"not-json-at-all").unwrap();
+        std::fs::write(&valid_after_pop, serde_json::to_vec(&msg_b).unwrap()).unwrap();
+
+        let mut q = OfflineQueue::open(&dir, DEFAULT_OFFLINE_QUEUE_MAX_BYTES).expect("open");
+        assert!(!stale_tmp.exists(), "stale .tmp must be removed on open");
+
+        let peeked = q.peek().expect("peek must skip corrupt entry").expect("msg_a");
+        assert_eq!(peeked, msg_a);
+        assert!(!corrupt_peek.exists(), "corrupt .msg must be deleted");
+
+        let popped_a = q.pop_front().expect("pop_front a").expect("msg_a");
+        assert_eq!(popped_a, msg_a);
+
+        let popped_b = q
+            .pop_front()
+            .expect("pop_front must skip corrupt entry")
+            .expect("msg_b");
+        assert_eq!(popped_b, msg_b);
+        assert!(!corrupt_pop.exists(), "corrupt .msg must be deleted");
+
+        assert!(q.peek().expect("peek empty").is_none());
+        assert!(q.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

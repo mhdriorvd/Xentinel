@@ -571,6 +571,38 @@ async fn releases_rbac_and_validation_reject_non_super_admin_and_traversal() {
             .await
             .unwrap();
         assert_eq!(rollout_res.status(), StatusCode::FORBIDDEN);
+
+        // SuperAdminUser extractor runs in FromRequestParts before body parsing/limits,
+        // so non-JSON or oversized payloads from non-SuperAdmin return 403 (not 400/413/415/422).
+        let bad_body_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/releases")
+                    .header(header::COOKIE, role_cookie)
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from("not-json-at-all"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_body_res.status(), StatusCode::FORBIDDEN);
+
+        let oversized_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/releases")
+                    .header(header::COOKIE, role_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(vec![b'x'; 25 * 1024 * 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized_res.status(), StatusCode::FORBIDDEN);
     }
 
     // Path traversal & bad version rejected on upload and download.
@@ -824,4 +856,207 @@ async fn offline_pending_device_receives_trigger_update_on_reconnect_and_failure
         "failed release must not auto-retry infinitely on reconnect"
     );
     let _ = ws2.close(None).await;
+}
+
+#[tokio::test]
+async fn release_rollout_prevents_stale_fallback_unscoped_failure_channel_downgrade_and_updated_overwrite() {
+    let (app, state, addr, _guard) = setup_server().await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let super_cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+
+    let (dev_id, dev_sk) =
+        enroll_device(&app, &super_cookie, "LAP-REG-01", "FP-REG-01").await;
+    sqlx::query("UPDATE devices SET group_id = $2 WHERE id = $1")
+        .bind(dev_id)
+        .bind(CANARY_GROUP_ID)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+    let (rel_sk, _) = generate_keypair();
+    for ver in ["0.2.0", "0.3.0"] {
+        let payload = format!("payload-{ver}");
+        let sha = sha256_hex(payload.as_bytes());
+        let manifest = ReleaseManifest::signed(ver, &sha, payload.len() as u64, &rel_sk);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/releases")
+                    .header(header::COOKIE, &super_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "version": ver,
+                            "sha256": sha,
+                            "signature_b64": manifest.signature,
+                            "binary_b64": STANDARD.encode(payload.as_bytes())
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    // Make sure 0.3.0 sorts strictly after 0.2.0 by created_at.
+    sqlx::query("UPDATE agent_releases SET created_at = NOW() - INTERVAL '10 minutes' WHERE version = '0.2.0'")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+    // 1. Both 0.2.0 and 0.3.0 are pending; 0.3.0 fails -> reconnect must NOT fall back to 0.2.0.
+    sqlx::query(
+        "INSERT INTO device_update_status (device_id, version, state, detail, updated_at)
+         VALUES ($1, '0.2.0', 'pending', 'queued for rollout', NOW()),
+                ($1, '0.3.0', 'pending', 'failed: bad signature', NOW())",
+    )
+    .bind(dev_id)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+    assert!(
+        xentinel_server::db::find_pending_release_for_device(state.db.pool(), dev_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "must not fall back to older pending release 0.2.0 after newer 0.3.0 failed"
+    );
+
+    // 2. Unscoped update_invalid_version (no valid version) must NOT disturb unrelated downloading row.
+    sqlx::query(
+        "UPDATE device_update_status SET state = 'downloading', detail = NULL
+         WHERE device_id = $1 AND version = '0.3.0'",
+    )
+    .bind(dev_id)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+    let mut ws = connect_ws(addr, dev_id, &dev_sk).await;
+    let invalid_err = AgentMessage::Error {
+        code: "update_invalid_version".into(),
+        message: "version=../bad; invalid release version".into(),
+    };
+    ws.send(WsMessage::Text(serde_json::to_string(&invalid_err).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (still_state, still_detail): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, detail FROM device_update_status WHERE device_id = $1 AND version = '0.3.0'",
+    )
+    .bind(dev_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(still_state, "downloading", "unrelated downloading row must stay untouched");
+    assert!(still_detail.is_none());
+
+    let invalid_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE device_id = $1 AND action = 'device_update_failed'",
+    )
+    .bind(dev_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(invalid_audit, 1, "audit log must still be written for update_invalid_version");
+
+    // 3. Stale pending/downloading with skewed client clock must NOT overwrite existing updated row,
+    //    and server NOW() must be used for updated_at.
+    let stale_clock = Utc::now() - chrono::Duration::days(365);
+    let recorded_upd = xentinel_server::db::record_device_update_status(
+        state.db.pool(),
+        dev_id,
+        "0.3.0",
+        UpdateState::Updated,
+        Some("verified"),
+        stale_clock,
+    )
+    .await
+    .unwrap();
+    assert!(recorded_upd);
+
+    let (upd_state, upd_ts): (String, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT state, updated_at FROM device_update_status WHERE device_id = $1 AND version = '0.3.0'",
+    )
+    .bind(dev_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(upd_state, "updated");
+    assert!(
+        (Utc::now() - upd_ts).num_seconds().abs() < 60,
+        "updated_at must come from server NOW(), got {upd_ts}"
+    );
+
+    for stale_state in [UpdateState::Pending, UpdateState::Downloading] {
+        let ok = xentinel_server::db::record_device_update_status(
+            state.db.pool(),
+            dev_id,
+            "0.3.0",
+            stale_state,
+            Some("stale"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(!ok, "{stale_state:?} must not overwrite updated state");
+    }
+
+    let (after_state,): (String,) = sqlx::query_as(
+        "SELECT state FROM device_update_status WHERE device_id = $1 AND version = '0.3.0'",
+    )
+    .bind(dev_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(after_state, "updated");
+
+    // 4. Promote 0.3.0 to stable, then trigger canary again -> channel must remain stable.
+    let promote = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases/0.3.0/rollout")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "target": "all" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promote.status(), StatusCode::OK);
+    assert_eq!(body_json(promote).await["channel"], "stable");
+
+    let canary_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/releases/0.3.0/rollout")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "target": "canary" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(canary_again.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(canary_again).await["channel"],
+        "stable",
+        "canary rollout must not downgrade stable channel"
+    );
+
+    let _ = ws.close(None).await;
 }

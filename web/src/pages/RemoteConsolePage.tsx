@@ -319,11 +319,12 @@ export function RemoteConsolePage() {
     }
 
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.defaultPrevented) return;
-      if (modeRef.current !== "remote_control") return;
       if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "x") {
+        releaseAllKeys();
         return;
       }
+      if (event.defaultPrevented) return;
+      if (modeRef.current !== "remote_control") return;
       if (shouldSkipKeyboardTarget(event.target)) return;
 
       const mapped = codeToScancode(event.code);
@@ -340,11 +341,12 @@ export function RemoteConsolePage() {
     }
 
     function handleKeyUp(event: KeyboardEvent) {
-      if (event.defaultPrevented) return;
-      if (modeRef.current !== "remote_control") return;
       if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "x") {
+        releaseAllKeys();
         return;
       }
+      if (event.defaultPrevented) return;
+      if (modeRef.current !== "remote_control") return;
       if (shouldSkipKeyboardTarget(event.target)) return;
 
       const mapped = codeToScancode(event.code);
@@ -493,6 +495,9 @@ export function RemoteConsolePage() {
         onDisconnect={handleDisconnect}
         onPopoverOpenChange={(open) => {
           popoverOpenRef.current = open;
+          if (open) {
+            releaseAllKeys();
+          }
         }}
       />
 

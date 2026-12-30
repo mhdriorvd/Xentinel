@@ -436,6 +436,13 @@ export function parseRemoteServerEvent(raw: string): RemoteServerEvent | null {
       case "session_ended":
       case "error":
         return parsed as unknown as RemoteServerEvent;
+      case "agent_error":
+        return {
+          type: "error",
+          code: typeof parsed.code === "string" ? parsed.code : undefined,
+          message:
+            typeof parsed.message === "string" ? parsed.message : undefined,
+        };
       default:
         return null;
     }

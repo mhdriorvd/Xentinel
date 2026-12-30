@@ -18,9 +18,12 @@ import {
 import { DataState } from "../components/DataState";
 import { Modal } from "../components/Modal";
 import { StatusDot } from "../components/StatusDot";
+import { useAuth } from "../context/AuthContext";
 import { formatLastSeen, formatRamMb, formatUptime } from "../lib/format";
 
 export function DevicesPage() {
+  const { user } = useAuth();
+  const isAuditor = user?.role === "Auditor";
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [devices, setDevices] = useState<Device[]>([]);
@@ -69,12 +72,14 @@ export function DevicesPage() {
 
   useEffect(() => {
     if (searchParams.get("enroll") === "1") {
-      setEnrollOpen(true);
+      if (!isAuditor) {
+        setEnrollOpen(true);
+      }
       const next = new URLSearchParams(searchParams);
       next.delete("enroll");
       setSearchParams(next, { replace: true });
     }
-  }, [searchParams, setSearchParams]);
+  }, [isAuditor, searchParams, setSearchParams]);
 
   const groups = useMemo(() => {
     const unique = new Set<string>();
@@ -177,7 +182,13 @@ export function DevicesPage() {
   }
 
   const installerCommand = createdToken
-    ? `.\\xentinel-setup.exe --server ${window.location.origin} --token ${createdToken.token}`
+    ? [
+        `# Opsi 1: Build installer siap pakai (xentinel-setup.exe)`,
+        `.\\installer\\build-installer.ps1 -ServerUrl ${window.location.origin} -EnrollmentToken ${createdToken.token}`,
+        ``,
+        `# Opsi 2: Jalankan script instalasi langsung sebagai Administrator`,
+        `.\\installer\\install-xentinel.ps1 -ServerUrl ${window.location.origin} -EnrollmentToken ${createdToken.token}`,
+      ].join("\n")
     : "";
 
   return (
@@ -202,14 +213,16 @@ export function DevicesPage() {
             <ArrowClockwise size={16} weight="regular" aria-hidden="true" />
             <span>Refresh</span>
           </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={openEnrollModal}
-          >
-            <Plus size={16} weight="regular" aria-hidden="true" />
-            <span>Tambah Device</span>
-          </button>
+          {!isAuditor && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={openEnrollModal}
+            >
+              <Plus size={16} weight="regular" aria-hidden="true" />
+              <span>Tambah Device</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -291,8 +304,8 @@ export function DevicesPage() {
               variant="empty"
               title="Belum ada laptop terdaftar."
               description="Unduh installer Windows dan jalankan dengan akun Administrator menggunakan Enrollment Token perusahaan."
-              actionLabel="Buat Enrollment Token"
-              onAction={openEnrollModal}
+              actionLabel={isAuditor ? undefined : "Buat Enrollment Token"}
+              onAction={isAuditor ? undefined : openEnrollModal}
             />
           )}
 

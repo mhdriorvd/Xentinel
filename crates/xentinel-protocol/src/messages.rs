@@ -95,6 +95,15 @@ pub struct EnrollResponse {
     pub heartbeat_interval_secs: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub id: u8,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellResult {
     pub job_id: Uuid,
@@ -141,6 +150,9 @@ pub enum AgentMessage {
     CaptureStopped {
         session_id: Uuid,
         reason: String,
+    },
+    Monitors {
+        monitors: Vec<MonitorInfo>,
     },
     Error {
         code: String,
@@ -270,5 +282,28 @@ mod tests {
         let upd_json = serde_json::to_string(&upd).unwrap();
         assert!(upd_json.contains("\"rolled_back\""));
         assert_eq!(serde_json::from_str::<AgentMessage>(&upd_json).unwrap(), upd);
+
+        let mons = AgentMessage::Monitors {
+            monitors: vec![
+                MonitorInfo {
+                    id: 0,
+                    left: 0,
+                    top: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                MonitorInfo {
+                    id: 1,
+                    left: 1920,
+                    top: 0,
+                    width: 1280,
+                    height: 720,
+                },
+            ],
+        };
+        let mons_json = serde_json::to_string(&mons).unwrap();
+        assert!(mons_json.contains("\"type\":\"monitors\""));
+        assert!(mons_json.contains("\"left\":1920"));
+        assert_eq!(serde_json::from_str::<AgentMessage>(&mons_json).unwrap(), mons);
     }
 }

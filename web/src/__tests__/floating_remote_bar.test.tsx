@@ -17,6 +17,7 @@ import {
   encodeInputEvent,
   encodeTileFrame,
   normalizeCanvasCoords,
+  parseRemoteServerEvent,
   type RemoteInputEvent,
   type TileFrame,
 } from "../lib/remoteProtocol";
@@ -274,6 +275,36 @@ describe("remoteProtocol binary codec matching Rust frames.rs", () => {
     expect(buildRemoteWsUrl("dev-1", "live")).toMatch(
       /\/ws\/admin\/remote\/dev-1\?mode=live$/
     );
+  });
+
+  it("parses error and legacy agent_error server events uniformly", () => {
+    expect(
+      parseRemoteServerEvent(
+        JSON.stringify({
+          type: "error",
+          code: "helper_error",
+          message: "capture failed",
+        })
+      )
+    ).toEqual({
+      type: "error",
+      code: "helper_error",
+      message: "capture failed",
+    });
+
+    expect(
+      parseRemoteServerEvent(
+        JSON.stringify({
+          type: "agent_error",
+          code: "send_sas_failed",
+          message: "requires LocalSystem",
+        })
+      )
+    ).toEqual({
+      type: "error",
+      code: "send_sas_failed",
+      message: "requires LocalSystem",
+    });
   });
 });
 
@@ -695,5 +726,66 @@ describe("RemoteConsolePage WS relay integration", () => {
       (item) => typeof item === "string" && item.includes("ping")
     );
     expect(pings).toHaveLength(0);
+  });
+
+  it("releases held modifier keys on popover open and Ctrl+Shift+X shortcut", async () => {
+    render(
+      <MemoryRouter initialEntries={["/remote/dev-99?mode=control"]}>
+        <Routes>
+          <Route path="/remote/:id" element={<RemoteConsolePage />} />
+          <Route path="/devices" element={<div>Devices List</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(MockWebSocket.instances).toHaveLength(1);
+    });
+    const ws = MockWebSocket.instances[0];
+
+    act(() => {
+      ws.emitJson({
+        type: "session_ready",
+        session_id: "sess-2",
+        device_id: "dev-99",
+        mode: "remote_control",
+        quality: "auto",
+        monitor_id: 0,
+      });
+    });
+
+    const decodedKeys = () =>
+      ws.sent
+        .filter((item): item is Uint8Array => item instanceof Uint8Array)
+        .map((bytes) => decodeInputEvent(bytes))
+        .filter((ev): ev is Extract<RemoteInputEvent, { type: "key" }> => ev.type === "key");
+
+    // Hold ControlLeft and ShiftLeft, then trigger Ctrl+Shift+X -> both must be released.
+    fireEvent.keyDown(window, { code: "ControlLeft", key: "Control", ctrlKey: true });
+    fireEvent.keyDown(window, { code: "ShiftLeft", key: "Shift", ctrlKey: true, shiftKey: true });
+    fireEvent.keyDown(window, { code: "KeyX", key: "X", ctrlKey: true, shiftKey: true });
+
+    const afterShortcut = decodedKeys();
+    const ctrlUp1 = afterShortcut.find(
+      (k) => k.scancode === 0x1d && !k.extended && !k.pressed
+    );
+    const shiftUp1 = afterShortcut.find(
+      (k) => k.scancode === 0x2a && !k.extended && !k.pressed
+    );
+    expect(ctrlUp1).toBeDefined();
+    expect(shiftUp1).toBeDefined();
+
+    // Clear recorded packets, reveal bar via Ctrl+Shift+X, hold AltLeft, open Quality popover -> AltLeft released.
+    ws.sent.length = 0;
+    fireEvent.keyDown(window, { code: "KeyX", key: "X", ctrlKey: true, shiftKey: true });
+    fireEvent.keyDown(window, { code: "AltLeft", key: "Alt", altKey: true });
+    fireEvent.click(screen.getByRole("button", { name: /Quality/i }));
+
+    await waitFor(() => {
+      const afterPopover = decodedKeys();
+      expect(
+        afterPopover.some((k) => k.scancode === 0x38 && !k.extended && !k.pressed)
+      ).toBe(true);
+    });
   });
 });

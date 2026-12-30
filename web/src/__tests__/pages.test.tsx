@@ -53,6 +53,17 @@ const sampleDevices = [
   },
 ];
 
+const mockAuditorAuth: AuthContextValue = {
+  ...mockAuth,
+  user: {
+    ...mockAuth.user!,
+    id: "adm-aud",
+    email: "auditor@company.local",
+    display_name: "Auditor ReadOnly",
+    role: "Auditor",
+  },
+};
+
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -73,9 +84,11 @@ describe("DevicesPage keyboard selection and token validation", () => {
     const user = userEvent.setup();
 
     render(
-      <MemoryRouter>
-        <DevicesPage />
-      </MemoryRouter>
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </AuthContext.Provider>
     );
 
     const rowBtn = await screen.findByRole("button", {
@@ -100,9 +113,11 @@ describe("DevicesPage keyboard selection and token validation", () => {
     const user = userEvent.setup();
 
     render(
-      <MemoryRouter>
-        <DevicesPage />
-      </MemoryRouter>
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </AuthContext.Provider>
     );
 
     await screen.findByRole("button", {
@@ -135,6 +150,83 @@ describe("DevicesPage keyboard selection and token validation", () => {
       (call) => String(call[0]).includes("/enrollment-tokens")
     );
     expect(postCalls).toHaveLength(0);
+  });
+
+  it("shows supported build-installer.ps1 and install-xentinel.ps1 commands without fake CLI flags", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).includes("/enrollment-tokens") && init?.method === "POST") {
+        return jsonResponse(
+          {
+            id: "tok-1",
+            label: "Batch Finance",
+            token_prefix: "xnt_abc",
+            max_uses: 10,
+            used_count: 0,
+            active: true,
+            created_at: "2026-12-30T03:00:00Z",
+            token: "xnt_secret_12345",
+          },
+          201
+        );
+      }
+      return jsonResponse(sampleDevices);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+
+    render(
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    await screen.findByRole("button", {
+      name: "Pilih LAP-FIN-01 untuk inspeksi",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Tambah Device" }));
+    await user.type(screen.getByLabelText("Label Token"), "Batch Finance");
+    await user.click(
+      screen.getByRole("button", { name: "Buat Enrollment Token" })
+    );
+
+    const cmdPre = await screen.findByText(/install-xentinel\.ps1/i);
+    const cmdText = cmdPre.textContent ?? "";
+    expect(cmdText).toContain("build-installer.ps1");
+    expect(cmdText).toContain("install-xentinel.ps1");
+    expect(cmdText).toContain("-ServerUrl");
+    expect(cmdText).toContain("-EnrollmentToken xnt_secret_12345");
+    expect(cmdText).not.toContain("--server");
+    expect(cmdText).not.toContain("--token");
+    expect(cmdText).not.toContain("\u2014");
+  });
+
+  it("hides enrollment controls for Auditor on DevicesPage", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(jsonResponse([]))
+    );
+
+    render(
+      <AuthContext.Provider value={mockAuditorAuth}>
+        <MemoryRouter initialEntries={["/devices?enroll=1"]}>
+          <DevicesPage />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    expect(
+      await screen.findByText("Belum ada laptop terdaftar.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Tambah Device" })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Buat Enrollment Token" })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });
 
@@ -184,6 +276,30 @@ describe("SettingsPage token validation", () => {
     );
     expect(postCalls).toHaveLength(0);
   });
+
+  it("skips enrollment-tokens fetch and shows read-only notice for Auditor", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <AuthContext.Provider value={mockAuditorAuth}>
+        <MemoryRouter>
+          <SettingsPage />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    expect(
+      await screen.findByText("Akses terbatas untuk SuperAdmin dan ItOperator.")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Akses terbatas untuk SuperAdmin.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Buat Token" })
+    ).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("DeviceDetailPage silent poll resilience and route reset", () => {
@@ -222,11 +338,13 @@ describe("DeviceDetailPage silent poll resilience and route reset", () => {
     );
 
     render(
-      <MemoryRouter initialEntries={["/devices/dev-1"]}>
-        <Routes>
-          <Route path="/devices/:id" element={<DeviceDetailPage />} />
-        </Routes>
-      </MemoryRouter>
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter initialEntries={["/devices/dev-1"]}>
+          <Routes>
+            <Route path="/devices/:id" element={<DeviceDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>
     );
 
     expect(await screen.findByText(/Get-Date/)).toBeInTheDocument();
@@ -272,14 +390,16 @@ describe("DeviceDetailPage silent poll resilience and route reset", () => {
     const user = userEvent.setup();
 
     render(
-      <MemoryRouter initialEntries={["/devices/dev-1"]}>
-        <nav>
-          <Link to="/devices/dev-2">Ke dev-2</Link>
-        </nav>
-        <Routes>
-          <Route path="/devices/:id" element={<DeviceDetailPage />} />
-        </Routes>
-      </MemoryRouter>
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter initialEntries={["/devices/dev-1"]}>
+          <nav>
+            <Link to="/devices/dev-2">Ke dev-2</Link>
+          </nav>
+          <Routes>
+            <Route path="/devices/:id" element={<DeviceDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>
     );
 
     expect(
@@ -298,5 +418,60 @@ describe("DeviceDetailPage silent poll resilience and route reset", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/hostname/)).not.toBeInTheDocument();
     expect(screen.getByLabelText(/Command/i)).toHaveValue("");
+  });
+
+  it("disables shell submission with honest copy for offline devices and disables writes for Auditor", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: RequestInfo | URL) => {
+        const href = String(url);
+        if (href.endsWith("/devices/dev-2")) return jsonResponse(sampleDevices[1]);
+        if (href.endsWith("/devices/dev-1")) return jsonResponse(sampleDevices[0]);
+        return jsonResponse([]);
+      })
+    );
+
+    const { unmount } = render(
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter initialEntries={["/devices/dev-2"]}>
+          <Routes>
+            <Route path="/devices/:id" element={<DeviceDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    expect(
+      await screen.findByText(
+        "Perangkat sedang offline. Perangkat harus online untuk menjalankan One-Shot PowerShell."
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/Command/i)).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Jalankan Command" })
+    ).toBeDisabled();
+
+    unmount();
+
+    render(
+      <AuthContext.Provider value={mockAuditorAuth}>
+        <MemoryRouter initialEntries={["/devices/dev-1"]}>
+          <Routes>
+            <Route path="/devices/:id" element={<DeviceDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    expect(
+      await screen.findByText(/Akses baca saja untuk role Auditor/i)
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/Command/i)).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Jalankan Command" })
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Revoke Device" })
+    ).toBeDisabled();
   });
 });

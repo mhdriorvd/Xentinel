@@ -38,6 +38,7 @@ use xentinel_protocol::frames::{
     PACKET_TAG_TILE_FRAME,
 };
 use xentinel_protocol::messages::{QualityPreset, RemoteMode, SpecialKey};
+pub use xentinel_protocol::messages::MonitorInfo;
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\xentinel-ipc";
 pub const MAX_IPC_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -54,15 +55,6 @@ const HELPER_SEND_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const HELPER_IO_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 const CMD_CHANNEL_CAP: usize = 64;
 const EVENT_CHANNEL_CAP: usize = 16;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MonitorInfo {
-    pub id: u8,
-    pub left: i32,
-    pub top: i32,
-    pub width: u32,
-    pub height: u32,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
