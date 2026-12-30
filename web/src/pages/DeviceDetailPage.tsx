@@ -10,7 +10,7 @@ import {
   Play,
   ShieldWarning,
 } from "@phosphor-icons/react";
-import { api, type Device, type ShellJob } from "../api/client";
+import { api, type Device, type DeviceGroup, type ShellJob } from "../api/client";
 import { DataState } from "../components/DataState";
 import { Modal } from "../components/Modal";
 import { StatusDot } from "../components/StatusDot";
@@ -34,6 +34,13 @@ export function DeviceDetailPage() {
   const { id } = useParams<{ id: string }>();
 
   const [device, setDevice] = useState<Device | null>(null);
+  const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [savingGroup, setSavingGroup] = useState(false);
+  const [groupFeedback, setGroupFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
   const [deviceState, setDeviceState] = useState<"loading" | "ready" | "error">("loading");
   const [deviceError, setDeviceError] = useState<string | null>(null);
 
@@ -56,6 +63,22 @@ export function DeviceDetailPage() {
   const [revoking, setRevoking] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
 
+  const loadGroups = useCallback(async () => {
+    try {
+      const data = await api.listGroups();
+      setDeviceGroups(
+        Array.isArray(data)
+          ? data.filter(
+              (g): g is DeviceGroup =>
+                Boolean(g && typeof g.id === "string" && typeof g.name === "string")
+            )
+          : []
+      );
+    } catch {
+      // Non-fatal; device metadata still displays current group_name.
+    }
+  }, []);
+
   const loadDevice = useCallback(async () => {
     if (!id) return;
     const reqId = ++deviceReqRef.current;
@@ -65,6 +88,7 @@ export function DeviceDetailPage() {
       const data = await api.getDevice(id);
       if (reqId !== deviceReqRef.current) return;
       setDevice(data);
+      setSelectedGroupId(data.group_id ?? "");
       setDeviceState("ready");
     } catch (err) {
       if (reqId !== deviceReqRef.current) return;
@@ -126,9 +150,12 @@ export function DeviceDetailPage() {
     setRevokeOpen(false);
     setRevokeReason("");
     setRevokeError(null);
+    setSelectedGroupId("");
+    setGroupFeedback(null);
     void loadDevice();
+    void loadGroups();
     void loadJobs();
-  }, [id, loadDevice, loadJobs]);
+  }, [id, loadDevice, loadGroups, loadJobs]);
 
   const hasActiveJob = jobs.some(
     (j) => j.status === "pending" || j.status === "running"
@@ -175,6 +202,36 @@ export function DeviceDetailPage() {
       );
     } finally {
       setRunningShell(false);
+    }
+  }
+
+  async function handleSaveGroup() {
+    if (!id || !device || isAuditor) return;
+    setSavingGroup(true);
+    setGroupFeedback(null);
+    try {
+      const updated = await api.updateDeviceGroup(
+        id,
+        selectedGroupId ? selectedGroupId : null
+      );
+      setDevice(updated);
+      setSelectedGroupId(updated.group_id ?? "");
+      setGroupFeedback({
+        kind: "success",
+        text: updated.group_name
+          ? `Grup divisi diperbarui ke ${updated.group_name}.`
+          : "Perangkat dipindahkan ke Tanpa Grup.",
+      });
+    } catch (err) {
+      setGroupFeedback({
+        kind: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Gagal memperbarui grup divisi perangkat.",
+      });
+    } finally {
+      setSavingGroup(false);
     }
   }
 
@@ -384,8 +441,61 @@ export function DeviceDetailPage() {
             </dd>
           </div>
           <div>
-            <dt style={{ color: "var(--color-muted-foreground)" }}>Grup</dt>
-            <dd className="m-0 font-medium">{device.group_name ?? "-"}</dd>
+            <dt style={{ color: "var(--color-muted-foreground)" }}>
+              Grup Divisi
+            </dt>
+            <dd className="m-0 font-medium">
+              {isAuditor ? (
+                <span>{device.group_name ?? "Tanpa Grup"}</span>
+              ) : (
+                <div className="flex flex-col gap-1.5 mt-1">
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label="Grup Divisi Perangkat"
+                      className="input-field py-1 px-2 fs-2"
+                      value={selectedGroupId}
+                      disabled={savingGroup}
+                      onChange={(e) => {
+                        setSelectedGroupId(e.target.value);
+                        setGroupFeedback(null);
+                      }}
+                    >
+                      <option value="">Tanpa Grup</option>
+                      {deviceGroups.map((grp) => (
+                        <option key={grp.id} value={grp.id}>
+                          {grp.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm shrink-0"
+                      disabled={
+                        savingGroup ||
+                        selectedGroupId === (device.group_id ?? "")
+                      }
+                      onClick={() => void handleSaveGroup()}
+                    >
+                      {savingGroup ? "Menyimpan..." : "Simpan"}
+                    </button>
+                  </div>
+                  {groupFeedback && (
+                    <span
+                      role={groupFeedback.kind === "error" ? "alert" : "status"}
+                      className="fs-1"
+                      style={{
+                        color:
+                          groupFeedback.kind === "error"
+                            ? "var(--color-destructive-text)"
+                            : "var(--color-success-text)",
+                      }}
+                    >
+                      {groupFeedback.text}
+                    </span>
+                  )}
+                </div>
+              )}
+            </dd>
           </div>
         </dl>
 

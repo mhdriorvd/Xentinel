@@ -277,11 +277,27 @@ pub async fn device_counts(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
 
 pub const DEFAULT_DEVICE_GROUP_ID: Uuid = Uuid::from_u128(1);
 
+pub fn is_system_device_group(id: Uuid) -> bool {
+    id == DEFAULT_DEVICE_GROUP_ID || id == CANARY_DEVICE_GROUP_ID
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DeviceGroupRow {
+    pub id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub device_count: i64,
+    pub token_count: i64,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct EnrollmentTokenRow {
     pub id: Uuid,
     pub label: String,
     pub token_prefix: String,
+    pub group_id: Option<Uuid>,
+    pub group_name: Option<String>,
     pub max_uses: Option<i32>,
     pub used_count: i32,
     pub expires_at: Option<DateTime<Utc>>,
@@ -300,6 +316,7 @@ pub struct DeviceRow {
     pub os_edition: Option<String>,
     pub os_build: Option<String>,
     pub agent_version: Option<String>,
+    pub group_id: Option<Uuid>,
     pub group_name: Option<String>,
     pub revoked: bool,
     pub revoked_reason: Option<String>,
@@ -348,11 +365,93 @@ pub struct EnrollOutcome {
     pub rotated_existing: bool,
 }
 
+pub async fn list_device_groups(pool: &PgPool) -> Result<Vec<DeviceGroupRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceGroupRow>(
+        "SELECT g.id, g.name, g.description,
+                (SELECT COUNT(*) FROM devices d WHERE d.group_id = g.id) AS device_count,
+                (SELECT COUNT(*) FROM enrollment_tokens t
+                 WHERE t.group_id = g.id AND t.revoked = FALSE) AS token_count,
+                g.created_at
+         FROM device_groups g
+         ORDER BY LOWER(g.name) ASC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_device_group(
+    pool: &PgPool,
+    group_id: Uuid,
+) -> Result<Option<DeviceGroupRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceGroupRow>(
+        "SELECT g.id, g.name, g.description,
+                (SELECT COUNT(*) FROM devices d WHERE d.group_id = g.id) AS device_count,
+                (SELECT COUNT(*) FROM enrollment_tokens t
+                 WHERE t.group_id = g.id AND t.revoked = FALSE) AS token_count,
+                g.created_at
+         FROM device_groups g
+         WHERE g.id = $1",
+    )
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_device_group_by_name_ci(
+    pool: &PgPool,
+    name: &str,
+) -> Result<Option<DeviceGroupRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceGroupRow>(
+        "SELECT g.id, g.name, g.description,
+                (SELECT COUNT(*) FROM devices d WHERE d.group_id = g.id) AS device_count,
+                (SELECT COUNT(*) FROM enrollment_tokens t
+                 WHERE t.group_id = g.id AND t.revoked = FALSE) AS token_count,
+                g.created_at
+         FROM device_groups g
+         WHERE LOWER(g.name) = LOWER($1)",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn insert_device_group(
+    pool: &PgPool,
+    name: &str,
+    description: Option<&str>,
+) -> Result<DeviceGroupRow, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query_as::<_, DeviceGroupRow>(
+        "INSERT INTO device_groups (id, name, description)
+         VALUES ($1, $2, $3)
+         RETURNING id, name, description, 0::BIGINT AS device_count, 0::BIGINT AS token_count, created_at",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(description)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn delete_device_group(
+    pool: &PgPool,
+    group_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "DELETE FROM device_groups WHERE id = $1 RETURNING name",
+    )
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_enrollment_token(
     pool: &PgPool,
     label: &str,
     token_prefix: &str,
     token_hash: &str,
+    group_id: Option<Uuid>,
     max_uses: Option<i32>,
     expires_at: Option<DateTime<Utc>>,
     created_by_id: Uuid,
@@ -363,18 +462,20 @@ pub async fn insert_enrollment_token(
             INSERT INTO enrollment_tokens
                 (id, label, token_prefix, token_hash, group_id, max_uses, expires_at, created_by)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING id, label, token_prefix, max_uses, used_count, expires_at, revoked, created_by, created_at
+            RETURNING id, label, token_prefix, group_id, max_uses, used_count, expires_at, revoked, created_by, created_at
          )
-         SELECT i.id, i.label, i.token_prefix, i.max_uses, i.used_count, i.expires_at, i.revoked,
+         SELECT i.id, i.label, i.token_prefix, i.group_id, g.name AS group_name,
+                i.max_uses, i.used_count, i.expires_at, i.revoked,
                 a.email AS created_by, i.created_at
          FROM inserted i
+         LEFT JOIN device_groups g ON g.id = i.group_id
          LEFT JOIN admins a ON a.id = i.created_by",
     )
     .bind(id)
     .bind(label)
     .bind(token_prefix)
     .bind(token_hash)
-    .bind(DEFAULT_DEVICE_GROUP_ID)
+    .bind(group_id)
     .bind(max_uses)
     .bind(expires_at)
     .bind(created_by_id)
@@ -384,9 +485,11 @@ pub async fn insert_enrollment_token(
 
 pub async fn list_enrollment_tokens(pool: &PgPool) -> Result<Vec<EnrollmentTokenRow>, sqlx::Error> {
     sqlx::query_as::<_, EnrollmentTokenRow>(
-        "SELECT t.id, t.label, t.token_prefix, t.max_uses, t.used_count, t.expires_at, t.revoked,
+        "SELECT t.id, t.label, t.token_prefix, t.group_id, g.name AS group_name,
+                t.max_uses, t.used_count, t.expires_at, t.revoked,
                 a.email AS created_by, t.created_at
          FROM enrollment_tokens t
+         LEFT JOIN device_groups g ON g.id = t.group_id
          LEFT JOIN admins a ON a.id = t.created_by
          ORDER BY t.created_at DESC",
     )
@@ -460,7 +563,7 @@ pub async fn enroll_device_tx(
     }
 
     let new_id = Uuid::new_v4();
-    let group_id = token.group_id.unwrap_or(DEFAULT_DEVICE_GROUP_ID);
+    let group_id = token.group_id;
     let has_inventory = params.inventory_json.is_some();
     let inv_value = params
         .inventory_json
@@ -481,7 +584,7 @@ pub async fn enroll_device_tx(
             os_edition = COALESCE(EXCLUDED.os_edition, devices.os_edition),
             os_build = COALESCE(EXCLUDED.os_build, devices.os_build),
             agent_version = EXCLUDED.agent_version,
-            group_id = COALESCE(devices.group_id, EXCLUDED.group_id),
+            group_id = COALESCE(EXCLUDED.group_id, devices.group_id),
             revoked = FALSE,
             revoked_reason = NULL,
             revoked_at = NULL,
@@ -517,6 +620,7 @@ pub async fn enroll_device_tx(
     let details_json = serde_json::json!({
         "token_id": token.id,
         "token_label": token.label,
+        "group_id": group_id,
         "hardware_fingerprint": params.hardware_fingerprint,
         "rotated_existing": rotated_existing,
         "agent_version": params.agent_version,
@@ -566,7 +670,7 @@ pub async fn is_device_revoked(pool: &PgPool, device_id: Uuid) -> Result<Option<
 pub async fn list_devices(pool: &PgPool) -> Result<Vec<DeviceRow>, sqlx::Error> {
     sqlx::query_as::<_, DeviceRow>(
         "SELECT d.id, d.hardware_fingerprint, d.public_key, d.hostname, d.last_user,
-                d.os_edition, d.os_build, d.agent_version, g.name AS group_name,
+                d.os_edition, d.os_build, d.agent_version, d.group_id, g.name AS group_name,
                 d.revoked, d.revoked_reason, d.revoked_at, d.screen_locked,
                 d.idle_seconds, d.last_seen_at, d.inventory_json, d.created_at
          FROM devices d
@@ -580,7 +684,7 @@ pub async fn list_devices(pool: &PgPool) -> Result<Vec<DeviceRow>, sqlx::Error> 
 pub async fn find_device(pool: &PgPool, device_id: Uuid) -> Result<Option<DeviceRow>, sqlx::Error> {
     sqlx::query_as::<_, DeviceRow>(
         "SELECT d.id, d.hardware_fingerprint, d.public_key, d.hostname, d.last_user,
-                d.os_edition, d.os_build, d.agent_version, g.name AS group_name,
+                d.os_edition, d.os_build, d.agent_version, d.group_id, g.name AS group_name,
                 d.revoked, d.revoked_reason, d.revoked_at, d.screen_locked,
                 d.idle_seconds, d.last_seen_at, d.inventory_json, d.created_at
          FROM devices d
@@ -590,6 +694,25 @@ pub async fn find_device(pool: &PgPool, device_id: Uuid) -> Result<Option<Device
     .bind(device_id)
     .fetch_optional(pool)
     .await
+}
+
+pub async fn update_device_group(
+    pool: &PgPool,
+    device_id: Uuid,
+    group_id: Option<Uuid>,
+) -> Result<Option<DeviceRow>, sqlx::Error> {
+    let updated = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE devices SET group_id = $2 WHERE id = $1 RETURNING id",
+    )
+    .bind(device_id)
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if updated.is_none() {
+        return Ok(None);
+    }
+    find_device(pool, device_id).await
 }
 
 pub async fn revoke_device(

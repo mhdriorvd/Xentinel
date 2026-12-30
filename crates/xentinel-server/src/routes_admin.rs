@@ -6,7 +6,7 @@ use axum::http::header::SET_COOKIE;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -25,8 +25,8 @@ use crate::auth::{
     verify_password, AdminRole, AdminUserResponse, AuthAdmin, SESSION_TTL_SECS,
 };
 use crate::db::{
-    self, append_audit_log, AgentReleaseRow, DeviceRow, DeviceUpdateStatusRow, EnrollmentTokenRow,
-    NewAuditLog, ShellJobRow,
+    self, append_audit_log, AgentReleaseRow, DeviceGroupRow, DeviceRow, DeviceUpdateStatusRow,
+    EnrollmentTokenRow, NewAuditLog, ShellJobRow,
 };
 use crate::ws_hub::AgentPresence;
 use crate::{validate_release_version, ApiError, AppState};
@@ -94,10 +94,50 @@ pub struct VpsHealthResponse {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CreateDeviceGroupRequest {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceGroupResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+    pub is_system: bool,
+    pub device_count: i64,
+    pub token_count: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<DeviceGroupRow> for DeviceGroupResponse {
+    fn from(row: DeviceGroupRow) -> Self {
+        Self {
+            is_system: db::is_system_device_group(row.id),
+            id: row.id,
+            name: row.name,
+            description: row.description,
+            device_count: row.device_count,
+            token_count: row.token_count,
+            created_at: row.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateDeviceGroupRequest {
+    pub group_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CreateEnrollmentTokenRequest {
     pub label: String,
     pub max_uses: Option<i32>,
     pub expires_in_hours: Option<i64>,
+    #[serde(default)]
+    pub auto_assign_group: bool,
+    pub group_id: Option<Uuid>,
+    pub new_group_name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,6 +145,8 @@ pub struct EnrollmentTokenResponse {
     pub id: Uuid,
     pub label: String,
     pub token_prefix: String,
+    pub group_id: Option<Uuid>,
+    pub group_name: Option<String>,
     pub max_uses: Option<i32>,
     pub used_count: i32,
     pub expires_at: Option<DateTime<Utc>>,
@@ -121,6 +163,8 @@ impl From<EnrollmentTokenRow> for EnrollmentTokenResponse {
             id: row.id,
             label: row.label,
             token_prefix: row.token_prefix,
+            group_id: row.group_id,
+            group_name: row.group_name,
             max_uses: row.max_uses,
             used_count: row.used_count,
             expires_at: row.expires_at,
@@ -164,6 +208,7 @@ pub struct DeviceResponse {
     pub ip_address: Option<String>,
     pub mac_address: Option<String>,
     pub uptime_seconds: Option<u64>,
+    pub group_id: Option<Uuid>,
     pub group_name: Option<String>,
     pub revoked: bool,
     pub created_at: DateTime<Utc>,
@@ -223,6 +268,7 @@ impl DeviceResponse {
             ip_address: inv_str(inv, "ip_address"),
             mac_address: inv_str(inv, "mac_address"),
             uptime_seconds: inv.get("uptime_seconds").and_then(Value::as_u64),
+            group_id: row.group_id,
             group_name: row.group_name,
             revoked: row.revoked,
             created_at: row.created_at,
@@ -301,8 +347,20 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/admin/devices", get(list_devices_handler))
         .route("/api/v1/admin/devices/{id}", get(get_device_handler))
         .route(
+            "/api/v1/admin/devices/{id}/group",
+            patch(update_device_group_handler),
+        )
+        .route(
             "/api/v1/admin/devices/{id}/revoke",
             post(revoke_device_handler),
+        )
+        .route(
+            "/api/v1/admin/groups",
+            get(list_groups_handler).post(create_group_handler),
+        )
+        .route(
+            "/api/v1/admin/groups/{id}",
+            delete(delete_group_handler),
         )
         .route(
             "/api/v1/admin/devices/{id}/shell",
@@ -679,6 +737,174 @@ async fn get_device_handler(
     Ok(Json(DeviceResponse::from_row(row, p.as_ref())))
 }
 
+async fn update_device_group_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<UpdateDeviceGroupRequest>,
+) -> Result<Json<DeviceResponse>, ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+
+    let target_group_name = match payload.group_id {
+        Some(gid) => {
+            let grp = db::find_device_group(state.db.pool(), gid)
+                .await?
+                .ok_or_else(|| ApiError::bad_request("Grup divisi tidak ditemukan."))?;
+            Some(grp.name)
+        }
+        None => None,
+    };
+
+    let updated = db::update_device_group(state.db.pool(), id, payload.group_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Perangkat tidak ditemukan."))?;
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    let detail_msg = match target_group_name.as_deref() {
+        Some(name) => format!("group={name}"),
+        None => "group=Tanpa Grup".to_string(),
+    };
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: Some(updated.id),
+            action: "device.group_updated",
+            target_type: Some("device"),
+            target_id: Some(&updated.id.to_string()),
+            target_label: Some(&updated.hostname),
+            detail: Some(&detail_msg),
+            ip_address: Some(&client_ip),
+            details_json: json!({
+                "group_id": updated.group_id,
+                "group_name": updated.group_name,
+            }),
+        },
+    )
+    .await?;
+
+    let p = state.hub.presence(updated.id);
+    Ok(Json(DeviceResponse::from_row(updated, p.as_ref())))
+}
+
+async fn list_groups_handler(
+    State(state): State<AppState>,
+    _admin: AuthAdmin,
+) -> Result<Json<Vec<DeviceGroupResponse>>, ApiError> {
+    let rows = db::list_device_groups(state.db.pool()).await?;
+    Ok(Json(
+        rows.into_iter().map(DeviceGroupResponse::from).collect(),
+    ))
+}
+
+async fn create_group_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Json(payload): Json<CreateDeviceGroupRequest>,
+) -> Result<(StatusCode, Json<DeviceGroupResponse>), ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+
+    let name = payload.name.trim();
+    if name.is_empty() || name.len() > 80 {
+        return Err(ApiError::bad_request(
+            "Nama grup divisi wajib diisi (maks 80 karakter).",
+        ));
+    }
+    let description = payload
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if description.is_some_and(|d| d.len() > 240) {
+        return Err(ApiError::bad_request(
+            "Deskripsi grup maksimal 240 karakter.",
+        ));
+    }
+
+    if db::find_device_group_by_name_ci(state.db.pool(), name)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::conflict(format!(
+            "Grup divisi '{name}' sudah ada."
+        )));
+    }
+
+    let inserted = match db::insert_device_group(state.db.pool(), name, description).await {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            return Err(ApiError::conflict(format!(
+                "Grup divisi '{name}' sudah ada."
+            )));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: None,
+            action: "device_group.created",
+            target_type: Some("device_group"),
+            target_id: Some(&inserted.id.to_string()),
+            target_label: Some(&inserted.name),
+            detail: description,
+            ip_address: Some(&client_ip),
+            details_json: json!({
+                "name": inserted.name,
+                "description": inserted.description,
+            }),
+        },
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(DeviceGroupResponse::from(inserted))))
+}
+
+async fn delete_group_handler(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    admin: AuthAdmin,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_role(&admin, &[AdminRole::SuperAdmin, AdminRole::ItOperator])?;
+    if db::is_system_device_group(id) {
+        return Err(ApiError::bad_request(
+            "Grup sistem bawaan (Default / Canary) tidak dapat dihapus.",
+        ));
+    }
+
+    let deleted_name = db::delete_device_group(state.db.pool(), id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Grup divisi tidak ditemukan."))?;
+
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    append_audit_log(
+        state.db.pool(),
+        NewAuditLog {
+            admin_id: Some(admin.id),
+            device_id: None,
+            action: "device_group.deleted",
+            target_type: Some("device_group"),
+            target_id: Some(&id.to_string()),
+            target_label: Some(&deleted_name),
+            detail: Some("device group deleted"),
+            ip_address: Some(&client_ip),
+            details_json: json!({}),
+        },
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn revoke_device_handler(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -867,6 +1093,74 @@ async fn create_enrollment_token_handler(
         None => None,
     };
 
+    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+
+    let resolved_group_id = if payload.auto_assign_group {
+        let new_name = payload
+            .new_group_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(name) = new_name {
+            if name.len() > 80 {
+                return Err(ApiError::bad_request(
+                    "Nama grup divisi maksimal 80 karakter.",
+                ));
+            }
+            if db::find_device_group_by_name_ci(state.db.pool(), name)
+                .await?
+                .is_some()
+            {
+                return Err(ApiError::conflict(format!(
+                    "Grup divisi '{name}' sudah ada. Pilih dari daftar grup yang tersedia."
+                )));
+            }
+            let created_group = match db::insert_device_group(state.db.pool(), name, None).await {
+                Ok(row) => row,
+                Err(sqlx::Error::Database(db_err))
+                    if db_err.code().as_deref() == Some("23505") =>
+                {
+                    return Err(ApiError::conflict(format!(
+                        "Grup divisi '{name}' sudah ada. Pilih dari daftar grup yang tersedia."
+                    )));
+                }
+                Err(err) => return Err(ApiError::from(err)),
+            };
+            append_audit_log(
+                state.db.pool(),
+                NewAuditLog {
+                    admin_id: Some(admin.id),
+                    device_id: None,
+                    action: "device_group.created",
+                    target_type: Some("device_group"),
+                    target_id: Some(&created_group.id.to_string()),
+                    target_label: Some(&created_group.name),
+                    detail: Some("created inline from enrollment token"),
+                    ip_address: Some(&client_ip),
+                    details_json: json!({
+                        "name": created_group.name,
+                        "source": "enrollment_token",
+                    }),
+                },
+            )
+            .await?;
+            Some(created_group.id)
+        } else if let Some(gid) = payload.group_id {
+            let exists = db::find_device_group(state.db.pool(), gid).await?.is_some();
+            if !exists {
+                return Err(ApiError::bad_request("Grup divisi yang dipilih tidak ditemukan."));
+            }
+            Some(gid)
+        } else {
+            return Err(ApiError::bad_request(
+                "Pilih grup divisi atau masukkan nama grup divisi baru.",
+            ));
+        }
+    } else {
+        None
+    };
+
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
     let plaintext = format!("xtk_{}", URL_SAFE_NO_PAD.encode(raw));
@@ -878,13 +1172,17 @@ async fn create_enrollment_token_handler(
         label,
         &token_prefix,
         &token_hash,
+        resolved_group_id,
         payload.max_uses,
         expires_at,
         admin.id,
     )
     .await?;
 
-    let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0));
+    let detail = match row.group_name.as_deref() {
+        Some(g) => format!("prefix={}, group={g}", row.token_prefix),
+        None => format!("prefix={}, group=Tanpa Grup", row.token_prefix),
+    };
     append_audit_log(
         state.db.pool(),
         NewAuditLog {
@@ -894,10 +1192,12 @@ async fn create_enrollment_token_handler(
             target_type: Some("enrollment_token"),
             target_id: Some(&row.id.to_string()),
             target_label: Some(&row.label),
-            detail: Some(&format!("prefix={}", row.token_prefix)),
+            detail: Some(&detail),
             ip_address: Some(&client_ip),
             details_json: json!({
                 "token_prefix": row.token_prefix,
+                "group_id": row.group_id,
+                "group_name": row.group_name,
                 "max_uses": row.max_uses,
                 "expires_at": row.expires_at,
             }),

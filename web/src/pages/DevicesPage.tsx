@@ -13,13 +13,26 @@ import {
 import {
   api,
   type Device,
+  type DeviceGroup,
   type EnrollmentTokenCreated,
 } from "../api/client";
 import { DataState } from "../components/DataState";
 import { Modal } from "../components/Modal";
 import { StatusDot } from "../components/StatusDot";
+import {
+  NEW_GROUP_OPTION,
+  TokenGroupFields,
+} from "../components/TokenGroupFields";
 import { useAuth } from "../context/AuthContext";
 import { formatLastSeen, formatRamMb, formatUptime } from "../lib/format";
+
+const UNASSIGNED_GROUP_FILTER = "__unassigned__";
+
+function isValidDeviceGroup(value: unknown): value is DeviceGroup {
+  if (!value || typeof value !== "object") return false;
+  const g = value as Partial<DeviceGroup>;
+  return typeof g.id === "string" && typeof g.name === "string";
+}
 
 export function DevicesPage() {
   const { user } = useAuth();
@@ -27,6 +40,7 @@ export function DevicesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [devices, setDevices] = useState<Device[]>([]);
+  const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
   const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -39,11 +53,25 @@ export function DevicesPage() {
   const [tokenLabel, setTokenLabel] = useState("");
   const [tokenMaxUses, setTokenMaxUses] = useState("10");
   const [tokenExpiryHours, setTokenExpiryHours] = useState("72");
+  const [autoAssignGroup, setAutoAssignGroup] = useState(false);
+  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [newGroupName, setNewGroupName] = useState("");
   const [tokenSubmitting, setTokenSubmitting] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [createdToken, setCreatedToken] =
     useState<EnrollmentTokenCreated | null>(null);
   const [copiedField, setCopiedField] = useState<"token" | "cmd" | null>(null);
+
+  const loadGroups = useCallback(async () => {
+    try {
+      const data = await api.listGroups();
+      setDeviceGroups(
+        Array.isArray(data) ? data.filter(isValidDeviceGroup) : []
+      );
+    } catch {
+      // Keep filter functional from device group names if groups call fails.
+    }
+  }, []);
 
   const loadDevices = useCallback(async () => {
     setLoadState("loading");
@@ -68,7 +96,8 @@ export function DevicesPage() {
 
   useEffect(() => {
     void loadDevices();
-  }, [loadDevices]);
+    void loadGroups();
+  }, [loadDevices, loadGroups]);
 
   useEffect(() => {
     if (searchParams.get("enroll") === "1") {
@@ -83,11 +112,14 @@ export function DevicesPage() {
 
   const groups = useMemo(() => {
     const unique = new Set<string>();
+    for (const g of deviceGroups) {
+      if (g.name) unique.add(g.name);
+    }
     for (const d of devices) {
       if (d.group_name) unique.add(d.group_name);
     }
-    return Array.from(unique).sort();
-  }, [devices]);
+    return Array.from(unique).sort((a, b) => a.localeCompare(b));
+  }, [deviceGroups, devices]);
 
   const filteredDevices = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -96,7 +128,9 @@ export function DevicesPage() {
       if (statusFilter !== "all" && statusFilter !== "revoked") {
         if (d.revoked || d.status !== statusFilter) return false;
       }
-      if (groupFilter !== "all" && (d.group_name ?? "") !== groupFilter) {
+      if (groupFilter === UNASSIGNED_GROUP_FILTER) {
+        if (d.group_name) return false;
+      } else if (groupFilter !== "all" && (d.group_name ?? "") !== groupFilter) {
         return false;
       }
       if (!query) return true;
@@ -106,7 +140,7 @@ export function DevicesPage() {
         d.ip_address,
         d.bios_serial,
         d.os_edition,
-        d.group_name,
+        d.group_name ?? "tanpa grup",
       ]
         .filter(Boolean)
         .some((field) => String(field).toLowerCase().includes(query));
@@ -128,7 +162,11 @@ export function DevicesPage() {
     setTokenError(null);
     setCreatedToken(null);
     setCopiedField(null);
+    setAutoAssignGroup(false);
+    setSelectedGroupId("");
+    setNewGroupName("");
     setEnrollOpen(true);
+    void loadGroups();
   }
 
   async function handleCreateToken(event: FormEvent<HTMLFormElement>) {
@@ -150,6 +188,26 @@ export function DevicesPage() {
       return;
     }
 
+    let groupIdPayload: string | null = null;
+    let newGroupPayload: string | null = null;
+    if (autoAssignGroup) {
+      if (selectedGroupId === NEW_GROUP_OPTION) {
+        const trimmedGroup = newGroupName.trim();
+        if (!trimmedGroup) {
+          setTokenError("Masukkan nama grup divisi baru.");
+          return;
+        }
+        newGroupPayload = trimmedGroup;
+      } else if (selectedGroupId) {
+        groupIdPayload = selectedGroupId;
+      } else {
+        setTokenError(
+          "Pilih grup divisi atau pilih buat grup divisi baru."
+        );
+        return;
+      }
+    }
+
     setTokenSubmitting(true);
     setTokenError(null);
     try {
@@ -157,9 +215,15 @@ export function DevicesPage() {
         label,
         max_uses: Number(maxUsesRaw),
         expires_in_hours: Number(expiryRaw),
+        auto_assign_group: autoAssignGroup,
+        group_id: groupIdPayload,
+        new_group_name: newGroupPayload,
       });
       setCreatedToken(created);
       setTokenLabel("");
+      if (newGroupPayload) {
+        await loadGroups();
+      }
     } catch (err) {
       setTokenError(
         err instanceof Error
@@ -208,7 +272,10 @@ export function DevicesPage() {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => void loadDevices()}
+            onClick={() => {
+              void loadDevices();
+              void loadGroups();
+            }}
           >
             <ArrowClockwise size={16} weight="regular" aria-hidden="true" />
             <span>Refresh</span>
@@ -265,12 +332,13 @@ export function DevicesPage() {
         </select>
 
         <select
-          className="input-field md:w-44"
+          className="input-field md:w-48"
           aria-label="Filter grup perangkat"
           value={groupFilter}
           onChange={(e) => setGroupFilter(e.target.value)}
         >
           <option value="all">Semua Grup</option>
+          <option value={UNASSIGNED_GROUP_FILTER}>Tanpa Grup</option>
           {groups.map((g) => (
             <option key={g} value={g}>
               {g}
@@ -327,6 +395,7 @@ export function DevicesPage() {
                 <thead>
                   <tr>
                     <th>Hostname &amp; User</th>
+                    <th>Grup Divisi</th>
                     <th>Status &amp; Last Seen</th>
                     <th>OS Edition</th>
                     <th>Agent</th>
@@ -365,6 +434,20 @@ export function DevicesPage() {
                               {device.last_user ?? "-"}
                             </span>
                           </div>
+                        </td>
+                        <td>
+                          {device.group_name ? (
+                            <span className="badge badge-primary">
+                              {device.group_name}
+                            </span>
+                          ) : (
+                            <span
+                              className="fs-1"
+                              style={{ color: "var(--color-muted-foreground)" }}
+                            >
+                              Tanpa Grup
+                            </span>
+                          )}
                         </td>
                         <td>
                           <div className="flex flex-col gap-1 items-start">
@@ -574,10 +657,10 @@ export function DevicesPage() {
                 </div>
                 <div>
                   <dt style={{ color: "var(--color-muted-foreground)" }}>
-                    Grup
+                    Grup Divisi
                   </dt>
                   <dd className="m-0 font-medium">
-                    {selectedDevice.group_name ?? "-"}
+                    {selectedDevice.group_name ?? "Tanpa Grup"}
                   </dd>
                 </div>
               </dl>
@@ -679,6 +762,23 @@ export function DevicesPage() {
               </div>
             </div>
 
+            <TokenGroupFields
+              idPrefix="devices-enroll"
+              groups={deviceGroups}
+              autoAssign={autoAssignGroup}
+              onAutoAssignChange={(value) => {
+                setAutoAssignGroup(value);
+                if (!value) {
+                  setSelectedGroupId("");
+                  setNewGroupName("");
+                }
+              }}
+              selectedGroupId={selectedGroupId}
+              onSelectedGroupIdChange={setSelectedGroupId}
+              newGroupName={newGroupName}
+              onNewGroupNameChange={setNewGroupName}
+            />
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -708,6 +808,19 @@ export function DevicesPage() {
               }}
             >
               Salin token ini sekarang. Nilai lengkap hanya ditampilkan sekali dan agen akan menghapus token lokal otomatis setelah enrollment berhasil.
+            </div>
+
+            <div className="flex items-center justify-between gap-2 fs-2">
+              <span style={{ color: "var(--color-muted-foreground)" }}>
+                Grup Divisi Tujuan:
+              </span>
+              {createdToken.group_name ? (
+                <span className="badge badge-primary">
+                  Auto: {createdToken.group_name}
+                </span>
+              ) : (
+                <span className="badge badge-neutral">Tanpa Grup</span>
+              )}
             </div>
 
             <div className="flex flex-col gap-1.5">

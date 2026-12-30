@@ -49,6 +49,21 @@ export interface DiskInfo {
   filesystem?: string | null;
 }
 
+export interface DeviceGroup {
+  id: string;
+  name: string;
+  description?: string | null;
+  is_system: boolean;
+  device_count: number;
+  token_count: number;
+  created_at: string;
+}
+
+export interface CreateDeviceGroupRequest {
+  name: string;
+  description?: string | null;
+}
+
 export interface Device {
   id: string;
   hostname: string;
@@ -69,6 +84,7 @@ export interface Device {
   ip_address?: string | null;
   mac_address?: string | null;
   uptime_seconds?: number | null;
+  group_id?: string | null;
   group_name?: string | null;
   revoked: boolean;
   created_at?: string | null;
@@ -98,6 +114,8 @@ export interface EnrollmentToken {
   id: string;
   label: string;
   token_prefix: string;
+  group_id?: string | null;
+  group_name?: string | null;
   max_uses?: number | null;
   used_count: number;
   expires_at?: string | null;
@@ -114,6 +132,9 @@ export interface CreateEnrollmentTokenRequest {
   label: string;
   max_uses?: number | null;
   expires_in_hours?: number | null;
+  auto_assign_group?: boolean;
+  group_id?: string | null;
+  new_group_name?: string | null;
 }
 
 export interface AuditLog {
@@ -268,6 +289,29 @@ export const api = {
   },
   getDevice(id: string) {
     return request<Device>(`/api/v1/admin/devices/${encodeURIComponent(id)}`);
+  },
+  updateDeviceGroup(id: string, groupId: string | null) {
+    return request<Device>(
+      `/api/v1/admin/devices/${encodeURIComponent(id)}/group`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ group_id: groupId }),
+      }
+    );
+  },
+  listGroups() {
+    return request<DeviceGroup[]>("/api/v1/admin/groups");
+  },
+  createGroup(payload: CreateDeviceGroupRequest) {
+    return request<DeviceGroup>("/api/v1/admin/groups", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteGroup(id: string) {
+    return request<void>(`/api/v1/admin/groups/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
   },
   revokeDevice(id: string, reason?: string) {
     return request<Device | void>(

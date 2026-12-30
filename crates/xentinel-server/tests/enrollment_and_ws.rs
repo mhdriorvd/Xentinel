@@ -841,3 +841,342 @@ async fn revoke_with_oversized_reason_still_delivers_ws_close_4403() {
             .unwrap();
     assert_eq!(stored_reason.as_deref(), Some(long_reason.as_str()));
 }
+
+#[tokio::test]
+async fn enrollment_token_auto_assign_division_groups_reenroll_and_manual_update() {
+    let (app, state, _addr, _guard) = setup_server().await;
+    state
+        .db
+        .bootstrap_super_admin("root@xentinel.local", "RootPass!2026", "Root")
+        .await
+        .unwrap();
+    let super_cookie = login_cookie(&app, "root@xentinel.local", "RootPass!2026").await;
+
+    // Create an Auditor account to verify RBAC on group mutation endpoints.
+    let aud_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/users")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "aud@xentinel.local",
+                        "display_name": "Auditor",
+                        "password": "AuditorPassword!2026",
+                        "role": "Auditor"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aud_res.status(), StatusCode::CREATED);
+    let auditor_cookie = login_cookie(&app, "aud@xentinel.local", "AuditorPassword!2026").await;
+
+    // 1. Token with auto_assign_group=false enrolls new device as Unassigned (null).
+    let unassigned_tok =
+        create_enrollment_token(&app, &super_cookie, "Generic Batch", Some(5), Some(24)).await;
+    assert!(unassigned_tok["group_id"].is_null());
+    assert!(unassigned_tok["group_name"].is_null());
+
+    let (_sk1, pk1) = generate_keypair();
+    let enroll1 = enroll_device(
+        &app,
+        unassigned_tok["token"].as_str().unwrap(),
+        "LAP-UNASSIGNED",
+        "BIOS-GRP-01|GUID-GRP-01",
+        &STANDARD.encode(pk1.to_bytes()),
+    )
+    .await;
+    assert_eq!(enroll1.status(), StatusCode::CREATED);
+    let dev1_id = body_json(enroll1).await["device_id"].as_str().unwrap().to_string();
+
+    let dev1_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/admin/devices/{dev1_id}"))
+                .header(header::COOKIE, &super_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev1_res.status(), StatusCode::OK);
+    let dev1 = body_json(dev1_res).await;
+    assert!(dev1["group_id"].is_null());
+    assert!(dev1["group_name"].is_null());
+
+    // 2. Token with auto_assign_group=true + new_group_name creates division inline and auto-assigns.
+    let fin_tok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/enrollment-tokens")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "label": "Rollout Finance",
+                        "max_uses": 5,
+                        "expires_in_hours": 24,
+                        "auto_assign_group": true,
+                        "new_group_name": "Finance"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fin_tok_res.status(), StatusCode::CREATED);
+    let fin_tok = body_json(fin_tok_res).await;
+    assert_eq!(fin_tok["group_name"], "Finance");
+    let finance_group_id = fin_tok["group_id"].as_str().unwrap().to_string();
+
+    // Case-insensitive duplicate group creation is rejected with 409 Conflict.
+    let dup_grp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "finance" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_grp.status(), StatusCode::CONFLICT);
+
+    // Enrolling dev1 with Finance token (re-enroll) moves it into Finance.
+    let (_sk2, pk2) = generate_keypair();
+    let enroll2 = enroll_device(
+        &app,
+        fin_tok["token"].as_str().unwrap(),
+        "LAP-UNASSIGNED",
+        "BIOS-GRP-01|GUID-GRP-01",
+        &STANDARD.encode(pk2.to_bytes()),
+    )
+    .await;
+    assert_eq!(enroll2.status(), StatusCode::OK);
+
+    let dev1_fin = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/admin/devices/{dev1_id}"))
+                    .header(header::COOKIE, &super_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dev1_fin["group_name"], "Finance");
+    assert_eq!(dev1_fin["group_id"], finance_group_id);
+
+    // 3. Create Operasional group via Settings endpoint + token selecting group_id -> re-enroll moves device.
+    let ops_grp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Operasional", "description": "Tim Ops" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops_grp_res.status(), StatusCode::CREATED);
+    let ops_grp = body_json(ops_grp_res).await;
+    let ops_group_id = ops_grp["id"].as_str().unwrap().to_string();
+
+    let ops_tok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/enrollment-tokens")
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "label": "Rollout Ops",
+                        "max_uses": 5,
+                        "expires_in_hours": 24,
+                        "auto_assign_group": true,
+                        "group_id": ops_group_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ops_tok_res.status(), StatusCode::CREATED);
+    let ops_tok = body_json(ops_tok_res).await;
+
+    let (_sk3, pk3) = generate_keypair();
+    let enroll3 = enroll_device(
+        &app,
+        ops_tok["token"].as_str().unwrap(),
+        "LAP-UNASSIGNED",
+        "BIOS-GRP-01|GUID-GRP-01",
+        &STANDARD.encode(pk3.to_bytes()),
+    )
+    .await;
+    assert_eq!(enroll3.status(), StatusCode::OK);
+
+    let dev1_ops = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/admin/devices/{dev1_id}"))
+                    .header(header::COOKIE, &super_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dev1_ops["group_name"], "Operasional");
+
+    // 4. Re-enrolling with unassigned token preserves existing Operasional group.
+    let (_sk4, pk4) = generate_keypair();
+    let enroll4 = enroll_device(
+        &app,
+        unassigned_tok["token"].as_str().unwrap(),
+        "LAP-UNASSIGNED",
+        "BIOS-GRP-01|GUID-GRP-01",
+        &STANDARD.encode(pk4.to_bytes()),
+    )
+    .await;
+    assert_eq!(enroll4.status(), StatusCode::OK);
+
+    let dev1_kept = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/admin/devices/{dev1_id}"))
+                    .header(header::COOKIE, &super_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dev1_kept["group_name"], "Operasional");
+
+    // 5. Auditor can GET /groups but gets 403 on POST/DELETE /groups and PATCH /devices/{id}/group.
+    let aud_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/admin/groups")
+                .header(header::COOKIE, &auditor_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aud_list.status(), StatusCode::OK);
+
+    let aud_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/devices/{dev1_id}/group"))
+                .header(header::COOKIE, &auditor_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "group_id": finance_group_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aud_patch.status(), StatusCode::FORBIDDEN);
+
+    // 6. Manual PATCH moves device to Finance, and deleting custom group resets device to null (system groups protected).
+    let patch_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/admin/devices/{dev1_id}/group"))
+                .header(header::COOKIE, &super_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "group_id": finance_group_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+    assert_eq!(body_json(patch_res).await["group_name"], "Finance");
+
+    let del_sys = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/v1/admin/groups/{}",
+                    xentinel_server::db::DEFAULT_DEVICE_GROUP_ID
+                ))
+                .header(header::COOKIE, &super_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_sys.status(), StatusCode::BAD_REQUEST);
+
+    let del_fin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/admin/groups/{finance_group_id}"))
+                .header(header::COOKIE, &super_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_fin.status(), StatusCode::NO_CONTENT);
+
+    let dev1_after_del = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/admin/devices/{dev1_id}"))
+                    .header(header::COOKIE, &super_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(dev1_after_del["group_id"].is_null());
+    assert!(dev1_after_del["group_name"].is_null());
+}

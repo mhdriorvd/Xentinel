@@ -298,7 +298,13 @@ describe("SettingsPage token validation", () => {
     expect(
       screen.queryByRole("button", { name: "Buat Token" })
     ).not.toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "Tambah Grup" })
+    ).not.toBeInTheDocument();
+    const calledUrls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(calledUrls.some((u) => u.includes("/enrollment-tokens"))).toBe(false);
+    expect(calledUrls.some((u) => u.includes("/users"))).toBe(false);
+    expect(calledUrls.some((u) => u.includes("/groups"))).toBe(true);
   });
 });
 
@@ -473,5 +479,222 @@ describe("DeviceDetailPage silent poll resilience and route reset", () => {
     expect(
       screen.getByRole("button", { name: "Revoke Device" })
     ).toBeDisabled();
+  });
+
+  it("allows SuperAdmin/ItOperator to change device division group manually", async () => {
+    const groups = [
+      {
+        id: "grp-fin",
+        name: "Finance",
+        description: null,
+        is_system: false,
+        device_count: 1,
+        token_count: 1,
+        created_at: "2026-12-30T00:00:00Z",
+      },
+    ];
+    let patchBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
+        const href = String(url);
+        if (href.endsWith("/devices/dev-1/group") && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonResponse({
+            ...sampleDevices[0],
+            group_id: "grp-fin",
+            group_name: "Finance",
+          });
+        }
+        if (href.endsWith("/devices/dev-1")) return jsonResponse(sampleDevices[0]);
+        if (href.endsWith("/groups")) return jsonResponse(groups);
+        return jsonResponse([]);
+      })
+    );
+    const user = userEvent.setup();
+
+    render(
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter initialEntries={["/devices/dev-1"]}>
+          <Routes>
+            <Route path="/devices/:id" element={<DeviceDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    const groupSelect = await screen.findByLabelText("Grup Divisi Perangkat");
+    await waitFor(() =>
+      expect(screen.getByRole("option", { name: "Finance" })).toBeInTheDocument()
+    );
+    await user.selectOptions(groupSelect, "grp-fin");
+    await user.click(screen.getByRole("button", { name: "Simpan" }));
+
+    expect(
+      await screen.findByText("Grup divisi diperbarui ke Finance.")
+    ).toBeInTheDocument();
+    expect(patchBody).toEqual({ group_id: "grp-fin" });
+  });
+});
+
+describe("Division groups auto-assign and filtering", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("supports inline new division group creation in enrollment token modal and Tanpa Grup filtering", async () => {
+    const groupedDevices = [
+      { ...sampleDevices[0], group_id: "grp-fin", group_name: "Finance" },
+      { ...sampleDevices[1], group_id: null, group_name: null },
+    ];
+    const groups = [
+      {
+        id: "grp-fin",
+        name: "Finance",
+        description: null,
+        is_system: false,
+        device_count: 1,
+        token_count: 1,
+        created_at: "2026-12-30T00:00:00Z",
+      },
+    ];
+    let createdPayload: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
+        const href = String(url);
+        if (href.includes("/enrollment-tokens") && init?.method === "POST") {
+          createdPayload = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonResponse(
+            {
+              id: "tok-hr",
+              label: "Batch HR",
+              token_prefix: "xtk_hr12",
+              group_id: "grp-hr",
+              group_name: "HR",
+              max_uses: 10,
+              used_count: 0,
+              active: true,
+              created_at: "2026-12-30T03:00:00Z",
+              token: "xtk_hr_secret",
+            },
+            201
+          );
+        }
+        if (href.includes("/groups")) return jsonResponse(groups);
+        return jsonResponse(groupedDevices);
+      })
+    );
+    const user = userEvent.setup();
+
+    render(
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter>
+          <DevicesPage />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Pilih LAP-FIN-01 untuk inspeksi" })
+    ).toBeInTheDocument();
+
+    // Filter to Tanpa Grup -> only LAP-OPS-02 remains.
+    await user.selectOptions(
+      screen.getByLabelText("Filter grup perangkat"),
+      "__unassigned__"
+    );
+    expect(
+      screen.queryByRole("button", { name: "Pilih LAP-FIN-01 untuk inspeksi" })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Pilih LAP-OPS-02 untuk inspeksi" })
+    ).toBeInTheDocument();
+
+    // Open Create Token modal, choose Ya -> Buat grup divisi baru -> HR.
+    await user.click(screen.getByRole("button", { name: "Tambah Device" }));
+    await user.type(screen.getByLabelText("Label Token"), "Batch HR");
+    await user.click(screen.getByLabelText(/Ya, otomatis masuk grup divisi/i));
+    await user.selectOptions(
+      screen.getByLabelText("Pilih Grup Divisi"),
+      "__new_group__"
+    );
+    await user.type(screen.getByLabelText("Nama Grup Divisi Baru"), "HR");
+    await user.click(
+      screen.getByRole("button", { name: "Buat Enrollment Token" })
+    );
+
+    expect(await screen.findByText("Auto: HR")).toBeInTheDocument();
+    expect(createdPayload).toMatchObject({
+      label: "Batch HR",
+      auto_assign_group: true,
+      group_id: null,
+      new_group_name: "HR",
+    });
+  });
+
+  it("lists and creates division groups on SettingsPage", async () => {
+    const groups: Array<{
+      id: string;
+      name: string;
+      description: string | null;
+      is_system: boolean;
+      device_count: number;
+      token_count: number;
+      created_at: string;
+    }> = [
+      {
+        id: "00000000-0000-0000-0000-000000000001",
+        name: "Default",
+        description: "Standard managed Windows endpoints",
+        is_system: true,
+        device_count: 0,
+        token_count: 0,
+        created_at: "2026-12-30T00:00:00Z",
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
+        const href = String(url);
+        if (href.endsWith("/groups") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as { name: string };
+          const created = {
+            id: "grp-sales",
+            name: body.name,
+            description: null,
+            is_system: false,
+            device_count: 0,
+            token_count: 0,
+            created_at: "2026-12-30T03:00:00Z",
+          };
+          groups.push(created);
+          return jsonResponse(created, 201);
+        }
+        if (href.endsWith("/groups")) return jsonResponse([...groups]);
+        if (href.includes("/enrollment-tokens")) return jsonResponse([]);
+        if (href.includes("/users")) return jsonResponse([]);
+        return jsonResponse([]);
+      })
+    );
+    const user = userEvent.setup();
+
+    render(
+      <AuthContext.Provider value={mockAuth}>
+        <MemoryRouter>
+          <SettingsPage />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    expect(await screen.findByText("Default")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hapus grup Default" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Tambah Grup" }));
+    await user.type(screen.getByLabelText("Nama Grup Divisi"), "Sales");
+    await user.click(screen.getByRole("button", { name: "Simpan Grup" }));
+
+    expect(await screen.findByText("Sales")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hapus grup Sales" })).toBeInTheDocument();
   });
 });

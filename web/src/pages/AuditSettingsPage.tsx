@@ -13,11 +13,16 @@ import {
   type AdminRole,
   type AdminUser,
   type AuditLog,
+  type DeviceGroup,
   type EnrollmentToken,
   type EnrollmentTokenCreated,
 } from "../api/client";
 import { DataState } from "../components/DataState";
 import { Modal } from "../components/Modal";
+import {
+  NEW_GROUP_OPTION,
+  TokenGroupFields,
+} from "../components/TokenGroupFields";
 import { useAuth } from "../context/AuthContext";
 import { formatTimestamp, isExpired } from "../lib/format";
 
@@ -240,10 +245,25 @@ export function SettingsPage() {
   const [tokensState, setTokensState] = useState<"loading" | "ready" | "error">("loading");
   const [tokensError, setTokensError] = useState<string | null>(null);
 
+  const [groups, setGroups] = useState<DeviceGroup[]>([]);
+  const [groupsState, setGroupsState] = useState<"loading" | "ready" | "error">("loading");
+  const [groupsError, setGroupsError] = useState<string | null>(null);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [groupNameInput, setGroupNameInput] = useState("");
+  const [groupDescInput, setGroupDescInput] = useState("");
+  const [groupSubmitting, setGroupSubmitting] = useState(false);
+  const [groupFormError, setGroupFormError] = useState<string | null>(null);
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<DeviceGroup | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState(false);
+  const [deleteGroupError, setDeleteGroupError] = useState<string | null>(null);
+
   const [createTokenOpen, setCreateTokenOpen] = useState(false);
   const [tokenLabel, setTokenLabel] = useState("");
   const [tokenMaxUses, setTokenMaxUses] = useState("10");
   const [tokenExpiryHours, setTokenExpiryHours] = useState("72");
+  const [autoAssignGroup, setAutoAssignGroup] = useState(false);
+  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [newGroupName, setNewGroupName] = useState("");
   const [tokenSubmitting, setTokenSubmitting] = useState(false);
   const [tokenFormError, setTokenFormError] = useState<string | null>(null);
   const [createdToken, setCreatedToken] =
@@ -263,6 +283,30 @@ export function SettingsPage() {
   const [newRole, setNewRole] = useState<AdminRole>("ItOperator");
   const [userSubmitting, setUserSubmitting] = useState(false);
   const [userFormError, setUserFormError] = useState<string | null>(null);
+
+  const loadGroups = useCallback(async () => {
+    setGroupsState("loading");
+    setGroupsError(null);
+    try {
+      const data = await api.listGroups();
+      setGroups(
+        Array.isArray(data)
+          ? data.filter(
+              (g): g is DeviceGroup =>
+                Boolean(g && typeof g.id === "string" && typeof g.name === "string")
+            )
+          : []
+      );
+      setGroupsState("ready");
+    } catch (err) {
+      setGroupsError(
+        err instanceof Error
+          ? err.message
+          : "Gagal memuat daftar Grup Divisi."
+      );
+      setGroupsState("error");
+    }
+  }, []);
 
   const loadTokens = useCallback(async () => {
     if (!canManageTokens) return;
@@ -299,13 +343,62 @@ export function SettingsPage() {
   }, [isSuperAdmin]);
 
   useEffect(() => {
+    void loadGroups();
     if (canManageTokens) {
       void loadTokens();
     }
     if (isSuperAdmin) {
       void loadUsers();
     }
-  }, [canManageTokens, isSuperAdmin, loadTokens, loadUsers]);
+  }, [canManageTokens, isSuperAdmin, loadGroups, loadTokens, loadUsers]);
+
+  async function handleCreateGroup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = groupNameInput.trim();
+    if (!name) {
+      setGroupFormError("Masukkan nama grup divisi.");
+      return;
+    }
+
+    setGroupSubmitting(true);
+    setGroupFormError(null);
+    try {
+      await api.createGroup({
+        name,
+        description: groupDescInput.trim() || undefined,
+      });
+      setCreateGroupOpen(false);
+      setGroupNameInput("");
+      setGroupDescInput("");
+      await loadGroups();
+    } catch (err) {
+      setGroupFormError(
+        err instanceof Error ? err.message : "Gagal membuat grup divisi."
+      );
+    } finally {
+      setGroupSubmitting(false);
+    }
+  }
+
+  async function handleDeleteGroup() {
+    if (!deleteGroupTarget) return;
+    setDeletingGroup(true);
+    setDeleteGroupError(null);
+    try {
+      await api.deleteGroup(deleteGroupTarget.id);
+      setDeleteGroupTarget(null);
+      await loadGroups();
+      if (canManageTokens) {
+        await loadTokens();
+      }
+    } catch (err) {
+      setDeleteGroupError(
+        err instanceof Error ? err.message : "Gagal menghapus grup divisi."
+      );
+    } finally {
+      setDeletingGroup(false);
+    }
+  }
 
   async function handleCreateToken(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -326,6 +419,26 @@ export function SettingsPage() {
       return;
     }
 
+    let groupIdPayload: string | null = null;
+    let newGroupPayload: string | null = null;
+    if (autoAssignGroup) {
+      if (selectedGroupId === NEW_GROUP_OPTION) {
+        const trimmedGroup = newGroupName.trim();
+        if (!trimmedGroup) {
+          setTokenFormError("Masukkan nama grup divisi baru.");
+          return;
+        }
+        newGroupPayload = trimmedGroup;
+      } else if (selectedGroupId) {
+        groupIdPayload = selectedGroupId;
+      } else {
+        setTokenFormError(
+          "Pilih grup divisi atau pilih buat grup divisi baru."
+        );
+        return;
+      }
+    }
+
     setTokenSubmitting(true);
     setTokenFormError(null);
     try {
@@ -333,10 +446,13 @@ export function SettingsPage() {
         label,
         max_uses: Number(maxUsesRaw),
         expires_in_hours: Number(expiryRaw),
+        auto_assign_group: autoAssignGroup,
+        group_id: groupIdPayload,
+        new_group_name: newGroupPayload,
       });
       setCreatedToken(created);
       setTokenLabel("");
-      await loadTokens();
+      await Promise.all([loadTokens(), loadGroups()]);
     } catch (err) {
       setTokenFormError(
         err instanceof Error
@@ -453,7 +569,11 @@ export function SettingsPage() {
                   setTokenFormError(null);
                   setCreatedToken(null);
                   setCopiedToken(false);
+                  setAutoAssignGroup(false);
+                  setSelectedGroupId("");
+                  setNewGroupName("");
                   setCreateTokenOpen(true);
+                  void loadGroups();
                 }}
               >
                 <Plus size={14} weight="regular" aria-hidden="true" />
@@ -529,6 +649,7 @@ export function SettingsPage() {
               <thead>
                 <tr>
                   <th>Label</th>
+                  <th>Grup Auto-Assign</th>
                   <th>Prefix</th>
                   <th>Pemakaian</th>
                   <th>Kedaluwarsa</th>
@@ -558,6 +679,20 @@ export function SettingsPage() {
                   return (
                     <tr key={tok.id}>
                       <td className="font-medium">{tok.label}</td>
+                      <td>
+                        {tok.group_name ? (
+                          <span className="badge badge-primary">
+                            {tok.group_name}
+                          </span>
+                        ) : (
+                          <span
+                            className="fs-1"
+                            style={{ color: "var(--color-muted-foreground)" }}
+                          >
+                            Tanpa Grup
+                          </span>
+                        )}
+                      </td>
                       <td className="font-mono-tabular">{tok.token_prefix}</td>
                       <td className="font-mono-tabular">
                         {tok.used_count} / {tok.max_uses ?? "tanpa batas"}
@@ -590,6 +725,150 @@ export function SettingsPage() {
           </div>
         )}
           </>
+        )}
+      </section>
+
+      <section className="card-flat overflow-hidden">
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 px-5 py-4"
+          style={{ borderBottom: "1px solid var(--color-border)" }}
+        >
+          <div>
+            <h2 className="fs-4 font-semibold">Grup Divisi</h2>
+            <p
+              className="fs-2 m-0 mt-0.5"
+              style={{ color: "var(--color-muted-foreground)" }}
+            >
+              Kelompokkan perangkat per divisi untuk penugasan otomatis saat enrollment dan filter di halaman Devices.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void loadGroups()}
+            >
+              <ArrowClockwise size={14} weight="regular" aria-hidden="true" />
+              <span>Refresh</span>
+            </button>
+            {canManageTokens && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setGroupFormError(null);
+                  setGroupNameInput("");
+                  setGroupDescInput("");
+                  setCreateGroupOpen(true);
+                }}
+              >
+                <Plus size={14} weight="regular" aria-hidden="true" />
+                <span>Tambah Grup</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {groupsState === "loading" && (
+          <DataState
+            variant="loading"
+            title="Memuat daftar Grup Divisi..."
+            rows={3}
+            compact
+          />
+        )}
+
+        {groupsState === "error" && (
+          <DataState
+            variant="error"
+            title="Gagal memuat Grup Divisi."
+            description={groupsError ?? "Periksa koneksi ke server Xentinel."}
+            actionLabel="Coba Lagi"
+            onAction={() => void loadGroups()}
+            compact
+          />
+        )}
+
+        {groupsState === "ready" && groups.length === 0 && (
+          <DataState
+            variant="empty"
+            title="Belum ada Grup Divisi."
+            description="Tambahkan grup divisi seperti Finance, HR, atau Operasional agar perangkat dapat dikelompokkan otomatis."
+            actionLabel={canManageTokens ? "Tambah Grup" : undefined}
+            onAction={
+              canManageTokens
+                ? () => {
+                    setGroupFormError(null);
+                    setCreateGroupOpen(true);
+                  }
+                : undefined
+            }
+            compact
+          />
+        )}
+
+        {groupsState === "ready" && groups.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="table-xentinel">
+              <thead>
+                <tr>
+                  <th>Nama Grup</th>
+                  <th>Deskripsi</th>
+                  <th>Perangkat</th>
+                  <th>Token Aktif</th>
+                  <th>Tipe</th>
+                  {canManageTokens && <th>Aksi</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {groups.map((grp) => (
+                  <tr key={grp.id}>
+                    <td className="font-medium">{grp.name}</td>
+                    <td style={{ color: "var(--color-muted-foreground)" }}>
+                      {grp.description ?? "-"}
+                    </td>
+                    <td className="font-mono-tabular">{grp.device_count}</td>
+                    <td className="font-mono-tabular">{grp.token_count}</td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          grp.is_system ? "badge-neutral" : "badge-primary"
+                        }`}
+                      >
+                        {grp.is_system ? "Sistem" : "Divisi"}
+                      </span>
+                    </td>
+                    {canManageTokens && (
+                      <td>
+                        {grp.is_system ? (
+                          <span
+                            className="fs-1"
+                            style={{ color: "var(--color-muted-foreground)" }}
+                          >
+                            Bawaan
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ color: "var(--color-destructive-text)" }}
+                            aria-label={`Hapus grup ${grp.name}`}
+                            onClick={() => {
+                              setDeleteGroupError(null);
+                              setDeleteGroupTarget(grp);
+                            }}
+                          >
+                            <Trash size={14} weight="regular" aria-hidden="true" />
+                            <span>Hapus</span>
+                          </button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
 
@@ -793,6 +1072,23 @@ export function SettingsPage() {
               </div>
             </div>
 
+            <TokenGroupFields
+              idPrefix="settings-enroll"
+              groups={groups}
+              autoAssign={autoAssignGroup}
+              onAutoAssignChange={(value) => {
+                setAutoAssignGroup(value);
+                if (!value) {
+                  setSelectedGroupId("");
+                  setNewGroupName("");
+                }
+              }}
+              selectedGroupId={selectedGroupId}
+              onSelectedGroupIdChange={setSelectedGroupId}
+              newGroupName={newGroupName}
+              onNewGroupNameChange={setNewGroupName}
+            />
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -815,6 +1111,18 @@ export function SettingsPage() {
             <p className="fs-2 m-0" style={{ color: "var(--color-body)" }}>
               Salin token di bawah sekarang karena hanya ditampilkan satu kali.
             </p>
+            <div className="flex items-center justify-between gap-2 fs-2">
+              <span style={{ color: "var(--color-muted-foreground)" }}>
+                Grup Divisi Tujuan:
+              </span>
+              {createdToken.group_name ? (
+                <span className="badge badge-primary">
+                  Auto: {createdToken.group_name}
+                </span>
+              ) : (
+                <span className="badge badge-neutral">Tanpa Grup</span>
+              )}
+            </div>
             <div className="flex items-center gap-2">
               <code
                 className="flex-1 p-2.5 rounded-md fs-2 font-mono-tabular break-all"
@@ -849,6 +1157,123 @@ export function SettingsPage() {
             </div>
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={createGroupOpen}
+        title="Tambah Grup Divisi"
+        description="Grup baru langsung tersedia pada pilihan pembuatan Enrollment Token dan detail perangkat."
+        onClose={() => setCreateGroupOpen(false)}
+      >
+        <form
+          onSubmit={(e) => void handleCreateGroup(e)}
+          className="flex flex-col gap-4"
+        >
+          {groupFormError && (
+            <div
+              role="alert"
+              className="p-3 rounded-md fs-2"
+              style={{
+                backgroundColor: "var(--color-destructive-bg)",
+                color: "var(--color-destructive-text)",
+              }}
+            >
+              {groupFormError}
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="group-name-input" className="fs-3 font-medium">
+              Nama Grup Divisi
+            </label>
+            <input
+              id="group-name-input"
+              type="text"
+              maxLength={80}
+              className="input-field"
+              placeholder="Contoh: Finance, HR, Sales"
+              value={groupNameInput}
+              onChange={(e) => setGroupNameInput(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="group-desc-input" className="fs-3 font-medium">
+              Deskripsi (opsional)
+            </label>
+            <input
+              id="group-desc-input"
+              type="text"
+              maxLength={240}
+              className="input-field"
+              placeholder="Contoh: Laptop operasional tim Finance Jakarta"
+              value={groupDescInput}
+              onChange={(e) => setGroupDescInput(e.target.value)}
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setCreateGroupOpen(false)}
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={groupSubmitting}
+            >
+              {groupSubmitting ? "Menyimpan..." : "Simpan Grup"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteGroupTarget)}
+        title="Hapus Grup Divisi?"
+        description="Perangkat yang saat ini berada di grup ini akan otomatis berubah menjadi Tanpa Grup (Unassigned)."
+        onClose={() => setDeleteGroupTarget(null)}
+        maxWidth={460}
+      >
+        <div className="flex flex-col gap-4">
+          {deleteGroupError && (
+            <div
+              role="alert"
+              className="p-3 rounded-md fs-2"
+              style={{
+                backgroundColor: "var(--color-destructive-bg)",
+                color: "var(--color-destructive-text)",
+              }}
+            >
+              {deleteGroupError}
+            </div>
+          )}
+          <p className="fs-3 m-0">
+            Grup: <strong>{deleteGroupTarget?.name}</strong> (
+            {deleteGroupTarget?.device_count ?? 0} perangkat)
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setDeleteGroupTarget(null)}
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              className="btn btn-destructive"
+              disabled={deletingGroup}
+              onClick={() => void handleDeleteGroup()}
+            >
+              {deletingGroup ? "Menghapus..." : "Hapus Grup"}
+            </button>
+          </div>
+        </div>
       </Modal>
 
       <Modal
