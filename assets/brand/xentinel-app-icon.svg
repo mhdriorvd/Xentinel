@@ -1,0 +1,24 @@
+<svg viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Xentinel App Icon">
+  <title>Xentinel — Crosshair Nexus App Icon</title>
+  <defs>
+    <linearGradient id="xentinel-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1F3A"/>
+      <stop offset="100%" stop-color="#0F2B52"/>
+    </linearGradient>
+    <linearGradient id="xentinel-tr-icon" x1="102" y1="26" x2="68" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="xentinel-bl-icon" x1="60" y1="68" x2="26" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#xentinel-bg)" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2"/>
+  <g transform="translate(14, 14)">
+    <polygon points="12,12 28,12 45.5,29.5 45.5,45.5 29.5,45.5 12,28" fill="#FFFFFF"/>
+    <polygon points="88,12 88,28 70.5,45.5 54.5,45.5 54.5,29.5 72,12" fill="url(#xentinel-tr-icon)"/>
+    <polygon points="88,88 72,88 54.5,70.5 54.5,54.5 70.5,54.5 88,72" fill="#FFFFFF"/>
+    <polygon points="12,88 12,72 29.5,54.5 45.5,54.5 45.5,70.5 28,88" fill="url(#xentinel-bl-icon)"/>
+  </g>
+</svg>

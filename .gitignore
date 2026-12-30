@@ -1,0 +1,27 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Local env, secrets, certificates, and installer staging
+.env
+.env.local
+deploy/.env
+*.key
+*.pem
+*.pfx
+*.p12
+installer/out/
+installer/certs/
+
+# Superpowers SDD scratch workspace
+/.superpowers/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
