@@ -351,12 +351,25 @@ describe("FloatingRemoteBar auto-hide, popovers, and accessibility", () => {
     expect(dock).toHaveAttribute("data-revealed", "true");
     expect(controls).not.toHaveAttribute("inert");
 
-    // 3. Opening Special Keys popover prevents auto-hide; Escape closes popover and returns focus to trigger
+    // 3. Opening Special Keys popover prevents auto-hide; Tab traps, Escape restores focus, Ctrl+Shift+X toggles from inside popover
     const specialKeysTrigger = screen.getByRole("button", {
       name: /Special Keys/i,
     });
     fireEvent.click(specialKeysTrigger);
     expect(screen.getByRole("dialog", { name: /Special Keys/i })).toBeInTheDocument();
+
+    const firstSpecialKey = screen.getByRole("button", { name: /Ctrl\+Alt\+Del/i });
+    const lastSpecialKey = screen.getByRole("button", { name: /Lock Screen/i });
+    act(() => {
+      vi.advanceTimersByTime(0);
+    });
+    expect(firstSpecialKey).toHaveFocus();
+
+    // Tab/Shift+Tab cycle inside open popover when dispatched on a focused popover button
+    fireEvent.keyDown(firstSpecialKey, { key: "Tab", shiftKey: true });
+    expect(lastSpecialKey).toHaveFocus();
+    fireEvent.keyDown(lastSpecialKey, { key: "Tab" });
+    expect(firstSpecialKey).toHaveFocus();
 
     fireEvent.mouseLeave(dock);
     act(() => {
@@ -365,9 +378,26 @@ describe("FloatingRemoteBar auto-hide, popovers, and accessibility", () => {
     expect(dock).toHaveAttribute("data-revealed", "true");
     expect(screen.getByRole("dialog", { name: /Special Keys/i })).toBeInTheDocument();
 
-    fireEvent.keyDown(window, { key: "Escape" });
+    // Escape dispatched directly on focused button inside popover closes dialog and restores focus
+    fireEvent.keyDown(firstSpecialKey, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: /Special Keys/i })).not.toBeInTheDocument();
     expect(specialKeysTrigger).toHaveFocus();
+
+    // Ctrl+Shift+X dispatched directly on focused button inside popover closes popover and hides bar
+    fireEvent.click(specialKeysTrigger);
+    const popoverBtn = screen.getByRole("button", { name: /Ctrl\+Alt\+Del/i });
+    act(() => {
+      vi.advanceTimersByTime(0);
+    });
+    expect(popoverBtn).toHaveFocus();
+    fireEvent.keyDown(popoverBtn, { key: "X", ctrlKey: true, shiftKey: true });
+    expect(screen.queryByRole("dialog", { name: /Special Keys/i })).not.toBeInTheDocument();
+    expect(dock).toHaveAttribute("data-revealed", "false");
+    expect(controls).toHaveAttribute("inert");
+
+    // Re-reveal for remaining Pin/Grip/Disconnect checks
+    fireEvent.keyDown(window, { key: "x", ctrlKey: true, shiftKey: true });
+    expect(dock).toHaveAttribute("data-revealed", "true");
 
     // 4. Pin toggle sets aria-pressed="true" and prevents auto-hide on pointer leave
     const pinBtn = screen.getByRole("button", { name: /Auto-Hide|Pinned/i });
@@ -393,6 +423,36 @@ describe("FloatingRemoteBar auto-hide, popovers, and accessibility", () => {
     // Disconnect triggers callback
     fireEvent.click(screen.getByRole("button", { name: /Disconnect/i }));
     expect(props.onDisconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps bar revealed on pointer leave while keyboard focus is inside capsule and hides after focus leaves", () => {
+    renderBar({ mode: "remote_control" });
+
+    const dock = screen.getByTestId("floating-remote-dock");
+    const controls = screen.getByTestId("floating-remote-controls");
+    const monitorBtn = screen.getByRole("button", { name: /Monitor/i });
+
+    monitorBtn.focus();
+    expect(monitorBtn).toHaveFocus();
+
+    fireEvent.mouseLeave(dock);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(dock).toHaveAttribute("data-revealed", "true");
+    expect(controls).not.toHaveAttribute("inert");
+
+    // Moving focus outside the bar schedules auto-hide after 650ms
+    monitorBtn.blur();
+    act(() => {
+      vi.advanceTimersByTime(649);
+    });
+    expect(dock).toHaveAttribute("data-revealed", "true");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(dock).toHaveAttribute("data-revealed", "false");
+    expect(controls).toHaveAttribute("inert");
   });
 
   it("disables Special Keys in Live View with helper text and enables them in Remote mode", () => {

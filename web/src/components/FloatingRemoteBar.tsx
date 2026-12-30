@@ -127,6 +127,7 @@ export function FloatingRemoteBar({
   const [shellJob, setShellJob] = useState<ShellJob | null>(null);
 
   const dockRef = useRef<HTMLDivElement | null>(null);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const notchRef = useRef<HTMLButtonElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -153,16 +154,39 @@ export function FloatingRemoteBar({
     }
   }, []);
 
-  const scheduleHide = useCallback(() => {
-    clearHideTimer();
-    if (pinnedRef.current || activePopoverRef.current !== null) return;
-    hideTimerRef.current = window.setTimeout(() => {
-      hideTimerRef.current = null;
-      if (!pinnedRef.current && activePopoverRef.current === null) {
-        setRevealed(false);
+  const isFocusInsideControls = useCallback(
+    (target: EventTarget | null = document.activeElement) =>
+      target instanceof HTMLElement &&
+      target !== notchRef.current &&
+      controlsRef.current?.contains(target) === true,
+    []
+  );
+
+  const scheduleHide = useCallback(
+    (nextFocus?: EventTarget | null) => {
+      clearHideTimer();
+      const focusTarget =
+        nextFocus === undefined ? document.activeElement : nextFocus;
+      if (
+        pinnedRef.current ||
+        activePopoverRef.current !== null ||
+        isFocusInsideControls(focusTarget)
+      ) {
+        return;
       }
-    }, AUTO_HIDE_DELAY_MS);
-  }, [clearHideTimer]);
+      hideTimerRef.current = window.setTimeout(() => {
+        hideTimerRef.current = null;
+        if (
+          !pinnedRef.current &&
+          activePopoverRef.current === null &&
+          !isFocusInsideControls()
+        ) {
+          setRevealed(false);
+        }
+      }, AUTO_HIDE_DELAY_MS);
+    },
+    [clearHideTimer, isFocusInsideControls]
+  );
 
   const revealBar = useCallback(() => {
     clearHideTimer();
@@ -360,9 +384,21 @@ export function FloatingRemoteBar({
         data-floating-bar="true"
         className="floating-remote-dock"
         onMouseEnter={revealBar}
-        onMouseLeave={scheduleHide}
+        onMouseLeave={() => scheduleHide()}
+        onFocusCapture={(event) => {
+          if (controlsRef.current?.contains(event.target as Node | null)) {
+            clearHideTimer();
+          }
+        }}
+        onBlurCapture={(event) => {
+          const next = event.relatedTarget as Node | null;
+          if (!next || !event.currentTarget.contains(next)) {
+            scheduleHide(next);
+          }
+        }}
       >
         <div
+          ref={controlsRef}
           data-testid="floating-remote-controls"
           inert={!revealed}
           aria-hidden={!revealed}
@@ -571,9 +607,6 @@ export function FloatingRemoteBar({
                     : "Tools Sesi Remote"
             }
             className="floating-remote-popover"
-            onKeyDown={(event) => {
-              event.stopPropagation();
-            }}
           >
             {activePopover === "monitor" && (
               <div className="flex flex-col gap-2">
